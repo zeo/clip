@@ -1762,10 +1762,20 @@ fn star(app: &AppHandle, shared: &Shared, paths: Vec<PathBuf>, on: bool) -> Resu
 
 fn rename(app: &AppHandle, shared: &Shared, path: PathBuf, name: String) -> Result<PathBuf, String> {
     clip_in_folder(shared, &path)?;
-    let to = library::renamed(&path, &name)?;
-    std::fs::rename(&path, &to).map_err(|e| format!("couldn't rename: {e}"))?;
+    let to = rename_clip(&path, &name, library::recycle)?;
     marked(shared, |marks, folder| marks.moved(folder, &path, &to))?;
     app.emit("clips", ());
+    Ok(to)
+}
+
+fn rename_clip(
+    path: &Path,
+    name: &str,
+    recycle: impl FnOnce(&[PathBuf]) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let to = library::renamed(path, name)?;
+    discard_original(path, recycle)?;
+    std::fs::rename(path, &to).map_err(|e| format!("couldn't rename: {e}"))?;
     Ok(to)
 }
 
@@ -2066,8 +2076,11 @@ fn join(app: &AppHandle, shared: &Shared, paths: Vec<PathBuf>) -> Result<PathBuf
 fn carried(marks: &[f64], ranges: &[(f64, f64)]) -> Vec<f64> {
     let mut before = 0.0;
     let mut kept = Vec::new();
+    let mut previous = None;
     for &(start, end) in ranges {
-        kept.extend(marks.iter().filter(|at| (start..=end).contains(*at)).map(|at| before + at - start));
+        let inside = |&&at: &&f64| (start..=end).contains(&at) && previous != Some(at);
+        kept.extend(marks.iter().filter(inside).map(|at| before + at - start));
+        previous = Some(end);
         before += end - start;
     }
     kept
@@ -2117,9 +2130,13 @@ fn restore_original(app: &AppHandle, shared: &Shared, path: PathBuf) -> Result<(
 /// Sends a replaced clip's original to the recycle bin once its undo has run out.
 fn drop_original(shared: &Shared, path: PathBuf) -> Result<(), String> {
     clip_in_folder(shared, &path)?;
+    discard_original(&path, library::recycle)
+}
+
+fn discard_original(path: &Path, recycle: impl FnOnce(&[PathBuf]) -> Result<(), String>) -> Result<(), String> {
     let original = path.with_extension("mp4.orig");
     match original.is_file() {
-        true => library::recycle(&[original]),
+        true => recycle(&[original]),
         false => Ok(()),
     }
 }
@@ -2454,6 +2471,11 @@ mod tests {
     }
 
     #[test]
+    fn touching_ranges_keep_a_shared_mark_once() {
+        assert_eq!(carried(&[2.0, 5.0, 8.0], &[(2.0, 5.0), (5.0, 8.0)]), [0.0, 3.0, 6.0]);
+    }
+
+    #[test]
     fn a_marked_clip_saves_after_the_newest_mark_while_it_still_holds_the_first() {
         let (first, s) = (Instant::now(), Duration::from_secs(1));
         let buffer = 30 * s;
@@ -2485,6 +2507,21 @@ mod tests {
         assert!(settings.notice_corner == notice::Corner::TopRight);
         assert!(settings.hotkeys == [Hotkey { action: Action::Save, mods: 1, key: 120, seconds: 0 }]);
         assert!(serde_json::from_str::<Settings>("{}").unwrap() == default);
+    }
+
+    #[test]
+    fn renaming_a_replacement_leaves_no_original_to_restore() {
+        let dir = std::env::temp_dir().join(format!("clip-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("a.mp4");
+        std::fs::write(&clip, "cut").unwrap();
+        std::fs::write(clip.with_extension("mp4.orig"), "whole").unwrap();
+        let renamed =
+            rename_clip(&clip, "b", |paths| std::fs::remove_file(&paths[0]).map_err(|e| e.to_string())).unwrap();
+        library::settle(&dir);
+        assert!(!clip.exists());
+        assert_eq!(std::fs::read_to_string(renamed).unwrap(), "cut");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
