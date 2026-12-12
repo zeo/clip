@@ -916,10 +916,19 @@ fn record(
         let settings = settings.lock().expect("settings poisoned");
         focus::focused(&settings.record, &settings.ignore)
     };
-    // the reason the buffer is short that the status last showed, which a failing drive changes
+    // Both drive and audio availability can change without restarting a recording.
+    let warnings = |recording: &Recording| {
+        let mut text =
+            recording.session.short().map_or_else(String::new, |why| format!(", a longer buffer won't fit: {why}"));
+        if let Some(why) = recording.session.sound.as_ref().and_then(crate::audio::Recording::warning) {
+            text.push_str(", ");
+            text.push_str(why);
+        }
+        text
+    };
     let told = RefCell::new(None);
     let report = |recording: &Result<Rc<Recording>, String>| {
-        *told.borrow_mut() = recording.as_ref().ok().and_then(|recording| recording.session.short());
+        let message = recording.as_deref().ok().map(warnings);
         let hotkeys = bound.borrow().clone();
         let taken = if hotkeys.iter().any(|bound| bound.taken) { ", a hotkey is taken by another app" } else { "" };
         let (mic_muted, taping) = (crate::audio::MIC_MUTED.load(Ordering::Relaxed), taping_since.get());
@@ -939,10 +948,7 @@ fn record(
                 message: format!(
                     "keeping the last {}{}{taken}",
                     length(recording.session.buffer()),
-                    recording
-                        .session
-                        .short()
-                        .map_or(String::new(), |why| format!(", a longer buffer won't fit: {why}"))
+                    message.as_deref().unwrap_or_default()
                 ),
                 paused: false,
                 hotkeys,
@@ -952,6 +958,7 @@ fn record(
                 summary: recording.session.summary.clone(),
             },
         };
+        *told.borrow_mut() = message;
         tray.set_checked("pause", next.paused);
         tray.set_checked("mic", next.mic_muted);
         tray.set_text("record", if next.taping == 0 { "start recording" } else { "stop recording" });
@@ -1166,7 +1173,7 @@ fn record(
                     report(&current);
                 }
             }
-            if current.as_ref().ok().and_then(|recording| recording.session.short()) != *told.borrow() {
+            if current.as_deref().ok().map(warnings) != *told.borrow() {
                 report(&current);
             }
             if let Some(mut running) = taping.take() {

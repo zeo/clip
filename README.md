@@ -120,7 +120,7 @@ Each source gets its own AAC track (192 kbps) on the video's clock:
 - one track per `--app EXE`, or per app switched on in settings, named after the exe
 - `mic`, with `--mic`, or switched on in settings
 
-Settings gives each track a volume from 0 to 200%, applied before encoding, and picks the microphone. A microphone that is gone falls back to the default device. Push to talk keeps the `mic` track silent until its key is held. The save sound has its own volume, up to 150%, and can be switched off.
+Settings gives each track a volume from 0 to 200%, applied before encoding, and picks the microphone. A microphone that is gone falls back to the default device. If no mic is available, only its track goes silent. clip retries automatically and keeps the video and other working tracks. The tray tooltip and the recording button's tooltip say when the mic or an app's audio is unavailable, and clear the warning when it recovers. Push to talk keeps the `mic` track silent until its key is held. The save sound has its own volume, up to 150%, and can be switched off.
 
 A process belongs to one track only, so nothing is heard twice. With no `voice` or `--app` track, `others` is a single capture of everything outside the game, so it also records Windows system sounds and the launcher that started the game.
 

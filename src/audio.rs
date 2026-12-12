@@ -148,7 +148,7 @@ pub fn mic_peak(device: &str) -> Result<f32> {
 pub fn playing() -> Result<Vec<String>> {
     // whatever thread asks, the session api wants com, and an apartment already set up is fine too
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let pids = Sessions::new(Arc::new(AtomicBool::new(false)))?.pids()?;
+    let pids = Sessions::new(Arc::new(AtomicBool::new(false)))?.scan()?.pids;
     let processes = Processes::snapshot();
     let own = std::process::id();
     let mut names: Vec<String> = pids
@@ -298,6 +298,7 @@ pub struct Recording {
     thread: JoinHandle<Result<()>>,
     /// why the thread ended, when it ended on an error
     died: Arc<OnceLock<String>>,
+    warning: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl Recording {
@@ -313,10 +314,11 @@ impl Recording {
         let sources: Vec<(Source, u32)> = lanes.iter().map(|lane| (lane.source.clone(), lane.gain)).collect();
         let (opened, ready) = mpsc::sync_channel(1);
         let died = Arc::new(OnceLock::new());
+        let warning = Arc::new(Mutex::new(None));
         let thread = {
-            let (rings, died) = (rings.clone(), died.clone());
+            let (rings, died, warning) = (rings.clone(), died.clone(), warning.clone());
             std::thread::spawn(move || {
-                let ran = run(&sources, clock, &rings, keeps, &stop, opened);
+                let ran = run(&sources, clock, &rings, keeps, &stop, opened, &warning);
                 if let Err(e) = &ran {
                     let _ = died.set(e.to_string());
                 }
@@ -324,7 +326,7 @@ impl Recording {
             })
         };
         match ready.recv() {
-            Ok(Ok(())) => Ok(Self { rings, thread, died }),
+            Ok(Ok(())) => Ok(Self { rings, thread, died, warning }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -337,6 +339,11 @@ impl Recording {
     pub fn dead(&self) -> Option<String> {
         let why = || self.died.get().cloned().unwrap_or_else(|| "the audio thread panicked".into());
         self.thread.is_finished().then(why)
+    }
+
+    /// A source is unavailable but the working tracks and the video are still recording.
+    pub fn warning(&self) -> Option<&'static str> {
+        *self.warning.lock().expect("audio warning poisoned")
     }
 
     pub fn finish(self) -> Result<()> {
@@ -355,22 +362,43 @@ fn run(
     mut keeps: Vec<Keep>,
     stop: &AtomicBool,
     opened: mpsc::SyncSender<Result<()>>,
+    warning: &Mutex<Option<&'static str>>,
 ) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let changed = Arc::new(AtomicBool::new(false));
-    let started = Sessions::new(changed.clone()).and_then(|mut sessions| {
+    let mut sessions = None;
+    let mut refresh = |channels: &mut [Channel]| -> Result<()> {
+        let next = rescan(
+            channels,
+            || {
+                // A failed enumeration drops the stale enumerator and its notification subscriptions.
+                let mut watcher = match sessions.take() {
+                    Some(watcher) => watcher,
+                    None => Sessions::new(changed.clone())?,
+                };
+                let scan = watcher.scan()?;
+                sessions = Some(watcher);
+                Ok(scan)
+            },
+            Input::open,
+        )?;
+        *warning.lock().expect("audio warning poisoned") = next;
+        Ok(())
+    };
+    let started = (|| -> Result<Vec<Channel>> {
         let mut channels =
             sources.iter().map(|(source, gain)| Channel::new(source.clone(), *gain)).collect::<Result<Vec<_>>>()?;
-        rescan(&mut channels, &mut sessions)?;
-        Ok((sessions, channels))
-    });
+        refresh(&mut channels)?;
+        Ok(channels)
+    })();
     let _ = opened.send(started.as_ref().map(|_| ()).map_err(Clone::clone));
-    let (mut sessions, mut channels) = started?;
+    let mut channels = started?;
     let mut scanned = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(POLL);
         if changed.swap(false, Ordering::Relaxed) || scanned.elapsed() >= RESCAN {
-            if let Err(e) = rescan(&mut channels, &mut sessions) {
+            if let Err(e) = refresh(&mut channels) {
+                *warning.lock().expect("audio warning poisoned") = Some("can't check audio sources, retrying");
                 crate::log::write(format_args!("couldn't look for new audio apps ({e})"));
             }
             scanned = Instant::now();
@@ -389,13 +417,65 @@ fn run(
     Ok(())
 }
 
-fn rescan(channels: &mut [Channel], sessions: &mut Sessions) -> Result<()> {
-    let sources: Vec<Source> = channels.iter().map(|channel| channel.source.clone()).collect();
-    let targets = assign(&sources, &Processes::snapshot(), &sessions.pids()?, std::process::id());
-    for (channel, pids) in channels.iter_mut().zip(targets) {
-        channel.retarget(&pids);
+#[derive(Default, Debug)]
+struct SessionScan {
+    pids: Vec<u32>,
+    incomplete: bool,
+}
+
+fn targets(
+    sources: &[Source],
+    processes: &Processes,
+    own: u32,
+    active: impl Iterator<Item = u32>,
+    scan: impl FnOnce() -> Result<SessionScan>,
+) -> Result<(Vec<Vec<u32>>, bool)> {
+    // In exclude mode loopback already covers every output. It does not need a physical endpoint.
+    let mut found = if sources.iter().any(|s| matches!(s, Source::Except(_))) {
+        SessionScan::default()
+    } else {
+        match scan() {
+            Ok(found) => found,
+            Err(e) if endpoint_gone(e.code()) => {
+                crate::log::write(format_args!("audio outputs unavailable, retrying ({e})"));
+                SessionScan { incomplete: true, ..SessionScan::default() }
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if found.incomplete {
+        // A missing output is not proof its apps stopped. Recheck live feeds against the current
+        // process tree, so an exited app is still dropped and no sound moves to two tracks.
+        found.pids.extend(active.filter(|&pid| pid != MIC));
     }
-    Ok(())
+    Ok((assign(sources, processes, &found.pids, own), found.incomplete))
+}
+
+fn rescan(
+    channels: &mut [Channel],
+    scan: impl FnOnce() -> Result<SessionScan>,
+    mut open: impl FnMut(&Source, u32) -> Result<Input>,
+) -> Result<Option<&'static str>> {
+    let sources: Vec<Source> = channels.iter().map(|channel| channel.source.clone()).collect();
+    let active = channels.iter().flat_map(|channel| channel.feeds.iter().map(|feed| feed.pid));
+    let (targets, mut apps) = targets(&sources, &Processes::snapshot(), std::process::id(), active, scan)?;
+    let mut mic = false;
+    for (channel, pids) in channels.iter_mut().zip(targets) {
+        channel.retarget_with(&pids, &mut open);
+        if !channel.failed.is_empty() {
+            if matches!(channel.source, Source::Microphone { .. }) {
+                mic = true;
+            } else {
+                apps = true;
+            }
+        }
+    }
+    Ok(match (mic, apps) {
+        (true, true) => Some("mic and some app audio unavailable, retrying"),
+        (true, false) => Some("mic unavailable, retrying"),
+        (false, true) => Some("some app audio may be missing, retrying"),
+        (false, false) => None,
+    })
 }
 
 /// One lane: a feed per process tree (or the microphone), mixed onto one timeline and encoded.
@@ -416,11 +496,9 @@ struct Feed {
 
 impl Channel {
     fn new(source: Source, gain: u32) -> Result<Self> {
-        Ok(Self { source, feeds: Vec::new(), failed: Vec::new(), position: 0, gain, aac: Aac::new()? })
-    }
-
-    fn retarget(&mut self, pids: &[u32]) {
-        self.retarget_with(pids, Input::open);
+        let aac = Aac::new()
+            .map_err(|e| windows::core::Error::new(e.code(), format!("opening the AAC encoder: {}", e.message())))?;
+        Ok(Self { source, feeds: Vec::new(), failed: Vec::new(), position: 0, gain, aac })
     }
 
     fn retarget_with(&mut self, pids: &[u32], mut open: impl FnMut(&Source, u32) -> Result<Input>) {
@@ -484,32 +562,38 @@ struct Input {
 impl Input {
     fn open(source: &Source, pid: u32) -> Result<Self> {
         unsafe {
-            let (client, loopback) = match source {
-                Source::Microphone { device, .. } => {
+            match source {
+                Source::Microphone { device, hold } => {
                     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                    // a microphone that was unplugged gives way to the default one, so the voice still records
-                    let chosen = (!device.is_empty())
-                        .then(|| devices.GetDevice(&HSTRING::from(device.as_str())).ok())
-                        .flatten()
-                        .filter(|chosen| chosen.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE));
-                    let device = match chosen {
-                        Some(chosen) => chosen,
-                        None => default_capture(|role| devices.GetDefaultAudioEndpoint(eCapture, role))?,
-                    };
-                    (device.Activate(CLSCTX_ALL, None)?, false)
+                    // A device can disappear at any point between lookup and Start.
+                    let open = |endpoint: IMMDevice| Self::start(endpoint.Activate(CLSCTX_ALL, None)?, Some(*hold));
+                    let chosen = (!device.is_empty()).then(|| {
+                        let endpoint = devices.GetDevice(&HSTRING::from(device.as_str()))?;
+                        if endpoint.GetState()? != DEVICE_STATE_ACTIVE {
+                            return Err(ERROR_NOT_FOUND.into());
+                        }
+                        open(endpoint)
+                    });
+                    capture_client(chosen, |role| open(devices.GetDefaultAudioEndpoint(eCapture, role)?))
                 }
-                Source::Except(_) => (process(pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)?, true),
-                _ => (process(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?, true),
-            };
+                Source::Except(_) => {
+                    Self::start(process(pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)?, None)
+                }
+                _ => Self::start(process(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?, None),
+            }
+        }
+    }
+
+    fn start(client: IAudioClient, mic_hold: Option<u32>) -> Result<Self> {
+        unsafe {
             // the engine converts to our format, so every lane feeds the encoder as is
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                | if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+                | if mic_hold.is_some() { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, DEVICE_BUFFER, 0, &wave(), None)?;
             let capture = client.GetService()?;
             client.Start()?;
-            let (hold, mic) = if let Source::Microphone { hold, .. } = source { (*hold, true) } else { (0, false) };
-            Ok(Self { client, capture, hold, mic })
+            Ok(Self { client, capture, hold: mic_hold.unwrap_or(0), mic: mic_hold.is_some() })
         }
     }
 
@@ -543,11 +627,24 @@ impl Drop for Input {
     }
 }
 
-fn default_capture<T>(mut get: impl FnMut(ERole) -> Result<T>) -> Result<T> {
-    match get(eConsole) {
-        Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => get(eCommunications),
-        other => other,
+fn endpoint_gone(code: HRESULT) -> bool {
+    code == ERROR_NOT_FOUND.to_hresult() || code == AUDCLNT_E_DEVICE_INVALIDATED
+}
+
+fn capture_client<T>(chosen: Option<Result<T>>, mut get: impl FnMut(ERole) -> Result<T>) -> Result<T> {
+    if let Some(result) = chosen {
+        match result {
+            Err(e) if endpoint_gone(e.code()) => {}
+            other => return other,
+        }
     }
+    for role in [eConsole, eCommunications] {
+        match get(role) {
+            Err(e) if endpoint_gone(e.code()) => {}
+            other => return other,
+        }
+    }
+    get(eMultimedia)
 }
 
 /// The processes holding audio sessions on any active output, with `changed` raised whenever an
@@ -576,17 +673,20 @@ impl Sessions {
         Ok(Self { devices, managers: Vec::new(), watch: Watch { changed }.into() })
     }
 
-    fn pids(&mut self) -> Result<Vec<u32>> {
-        let mut pids = Vec::new();
+    fn scan(&mut self) -> Result<SessionScan> {
+        let mut found = SessionScan::default();
         unsafe {
             let endpoints = self.devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..endpoints.GetCount()? {
-                if let Err(e) = self.endpoint_pids(&endpoints, i, &mut pids) {
+            let count = endpoints.GetCount()?;
+            found.incomplete = count == 0;
+            for i in 0..count {
+                if let Err(e) = self.endpoint_pids(&endpoints, i, &mut found.pids) {
+                    found.incomplete = true;
                     crate::log::write(format_args!("couldn't read audio sessions on output {i} ({e})"));
                 }
             }
         }
-        Ok(pids)
+        Ok(found)
     }
 
     unsafe fn endpoint_pids(&mut self, endpoints: &IMMDeviceCollection, index: u32, pids: &mut Vec<u32>) -> Result<()> {
@@ -606,8 +706,11 @@ impl Sessions {
                 }
             };
             // counting the sessions is also what switches notifications on
-            let sessions = match manager.GetSessionEnumerator() {
-                Ok(sessions) => sessions,
+            let (sessions, count) = match manager.GetSessionEnumerator().and_then(|sessions| {
+                let count = sessions.GetCount()?;
+                Ok((sessions, count))
+            }) {
+                Ok(result) => result,
                 Err(e) => {
                     if let Some(pos) = self.managers.iter().position(|(k, _)| *k == key) {
                         let (_, stale) = self.managers.remove(pos);
@@ -616,7 +719,7 @@ impl Sessions {
                     return Err(e);
                 }
             };
-            for j in 0..sessions.GetCount()? {
+            for j in 0..count {
                 let Ok(session) = sessions.GetSession(j) else { continue };
                 let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
                 if control.IsSystemSoundsSession() == S_OK
@@ -1124,15 +1227,16 @@ mod tests {
         let fail = |_: &Source, pid: u32| -> Result<Input> {
             assert_eq!(pid, MIC);
             attempts += 1;
-            Err(ERROR_NOT_FOUND.into())
+            capture_client(None, |_| Err(ERROR_NOT_FOUND.into()))
         };
-        channel.retarget_with(&[MIC], fail);
+        let warning = rescan(std::slice::from_mut(&mut channel), || Ok(SessionScan::default()), fail).unwrap();
+        assert_eq!(warning, Some("mic unavailable, retrying"));
         assert_eq!(attempts, 1);
         assert!(channel.feeds.is_empty());
         assert_eq!(channel.failed.len(), 1);
         assert_eq!(channel.failed[0].0, MIC);
 
-        // retry is suppressed during the cooldown window
+        // A failed source is retried only after the cooldown.
         channel.retarget_with(&[MIC], |_, _| {
             attempts += 1;
             Err(ERROR_NOT_FOUND.into())
@@ -1159,9 +1263,72 @@ mod tests {
     }
 
     #[test]
+    fn game_and_exclude_loopback_need_no_output_enumerator() {
+        let sources = [Source::Process(20), Source::Except(20), Source::Microphone { device: String::new(), hold: 0 }];
+        let running = processes(&[(20, 1, "game.exe")]);
+        let (feeds, partial) =
+            targets(&sources, &running, 7, std::iter::empty(), || panic!("unexpected scan")).unwrap();
+        assert_eq!(feeds, [vec![20], vec![20], vec![MIC]]);
+        assert!(!partial);
+    }
+
+    #[test]
+    fn missing_outputs_keep_live_feeds_until_a_complete_scan() {
+        let sources = [Source::Process(20), Source::Rest, Source::Named(vec!["chat.exe".into()])];
+        let running = processes(&[(20, 1, "game.exe"), (30, 1, "chat.exe"), (40, 1, "music.exe"), (50, 1, "web.exe")]);
+        let plan = |scan| targets(&sources, &running, 7, [20, 30, 40, 99, MIC].into_iter(), || scan);
+        for code in [ERROR_NOT_FOUND.to_hresult(), AUDCLNT_E_DEVICE_INVALIDATED] {
+            let (feeds, partial) = plan(Err(code.into())).unwrap();
+            assert!(partial);
+            assert_eq!(feeds, [vec![20], vec![40], vec![30]]);
+        }
+        let (feeds, partial) = plan(Ok(SessionScan { pids: vec![50], incomplete: true })).unwrap();
+        assert!(partial);
+        assert_eq!(feeds, [vec![20], vec![40, 50], vec![30]]);
+        let (feeds, partial) = plan(Ok(SessionScan { pids: vec![50], incomplete: false })).unwrap();
+        assert!(!partial);
+        assert_eq!(feeds, [vec![20], vec![50], vec![30]]);
+        assert_eq!(plan(Err(E_FAIL.into())).unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
+    fn missing_outputs_on_startup_still_open_named_and_microphone_feeds() {
+        let sources = [
+            Source::Process(20),
+            Source::Rest,
+            Source::Named(vec!["chat.exe".into()]),
+            Source::Microphone { device: String::new(), hold: 0 },
+        ];
+        let running = processes(&[(20, 1, "game.exe"), (30, 1, "chat.exe")]);
+        let (feeds, partial) =
+            targets(&sources, &running, 7, std::iter::empty(), || Err(ERROR_NOT_FOUND.into())).unwrap();
+        assert!(partial);
+        assert_eq!(feeds, [vec![20], vec![], vec![30], vec![MIC]]);
+    }
+
+    #[test]
+    fn microphone_activation_recovers_from_a_stale_endpoint_but_not_unrelated_errors() {
+        let selected = capture_client(Some(Ok("chosen")), |_| panic!("unexpected fallback"));
+        assert_eq!(selected.unwrap(), "chosen");
+        let mut roles = Vec::new();
+        let picked = capture_client(Some(Err(AUDCLNT_E_DEVICE_INVALIDATED.into())), |role| {
+            roles.push(role);
+            if role == eMultimedia {
+                Ok("media")
+            } else {
+                Err(ERROR_NOT_FOUND.into())
+            }
+        });
+        assert_eq!(picked.unwrap(), "media");
+        assert_eq!(roles, vec![eConsole, eCommunications, eMultimedia]);
+        let denied = capture_client::<&str>(Some(Err(E_FAIL.into())), |_| panic!("unexpected fallback"));
+        assert_eq!(denied.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
     fn default_capture_falls_back_to_communications_only_on_not_found() {
         let mut roles = Vec::new();
-        let picked = default_capture(|role| {
+        let picked = capture_client(None, |role| {
             roles.push(role);
             if role == eConsole {
                 Err(ERROR_NOT_FOUND.into())
@@ -1173,7 +1340,7 @@ mod tests {
         assert_eq!(roles, vec![eConsole, eCommunications]);
 
         let mut roles = Vec::new();
-        let err = default_capture::<&str>(|role| {
+        let err = capture_client::<&str>(None, |role| {
             roles.push(role);
             Err(E_FAIL.into())
         });
