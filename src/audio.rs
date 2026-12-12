@@ -540,10 +540,9 @@ impl Channel {
         let lost = self.feeds.len() < before;
         let target = (clock.now() - LAG) * RATE as i64 / SECOND;
         let mut timelines: Vec<&mut Timeline> = self.feeds.iter_mut().map(|feed| &mut feed.timeline).collect();
-        let packets = match mix(&mut timelines, &mut self.position, target, self.gain) {
-            Some((pts, pcm)) => self.aac.encode(pts, &pcm)?,
-            None => Vec::new(),
-        };
+        let packets = mix(&mut timelines, &mut self.position, target, self.gain, |pts, pcm| self.aac.encode(pts, pcm))
+            .transpose()?
+            .unwrap_or_default();
         Ok((packets, lost))
     }
 }
@@ -840,28 +839,41 @@ impl Timeline {
 }
 
 /// Sums every feed from `position` up to the frame all of them have reached (or up to `target`
-/// when the lane has none) at `gain` percent, returning the time of the first sample and the mixed
-/// samples. Every timeline's pending samples start at `position`, before and after.
-fn mix(timelines: &mut [&mut Timeline], position: &mut i64, target: i64, gain: u32) -> Option<(i64, Vec<u8>)> {
+/// when the lane has none) at `gain` percent, passing the first sample's time and mixed PCM to
+/// `consume`. Every timeline's pending samples start at `position`, before and after.
+fn mix<T>(
+    timelines: &mut [&mut Timeline],
+    position: &mut i64,
+    target: i64,
+    gain: u32,
+    consume: impl FnOnce(i64, &[u8]) -> T,
+) -> Option<T> {
     timelines.iter_mut().for_each(|timeline| timeline.fill(target));
     let end = timelines.iter().map(|timeline| timeline.frames).min().unwrap_or(target);
     if end <= *position {
         return None;
     }
     let length = (end - *position) as usize * BLOCK;
+    let pts = *position * SECOND / RATE as i64;
+    *position = end;
+    // The usual game and others lanes each have one feed at 100%. Borrow its
+    // already aligned PCM; dropping the drain keeps the allocation for the next poll.
+    match timelines {
+        [] => return Some(consume(pts, &vec![0; length])),
+        [one] if gain == 100 => return Some(consume(pts, one.pending.drain(..length).as_slice())),
+        _ => {}
+    }
     let mut sum = vec![0i32; length / 2];
     for timeline in timelines.iter_mut() {
         for (total, sample) in sum.iter_mut().zip(timeline.pending.drain(..length).as_slice().as_chunks::<2>().0) {
             *total += i16::from_le_bytes(*sample) as i32;
         }
     }
-    let pcm = sum
-        .iter()
-        .flat_map(|&total| ((total * gain as i32 / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes())
+    let pcm: Vec<u8> = sum
+        .into_iter()
+        .flat_map(|total| ((total * gain as i32 / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes())
         .collect();
-    let pts = *position * SECOND / RATE as i64;
-    *position = end;
-    Some((pts, pcm))
+    Some(consume(pts, &pcm))
 }
 
 /// The in-box AAC-LC encoder at 48 kHz stereo.
@@ -1007,9 +1019,12 @@ mod tests {
         value.to_le_bytes().repeat((ms * PER_MS) as usize * CHANNELS as usize)
     }
 
-    fn mixed(timelines: &mut [&mut Timeline], position: &mut i64, target_ms: i64) -> (i64, Vec<i16>) {
-        let (pts, pcm) = mix(timelines, position, target_ms * PER_MS, 100).unwrap();
+    fn samples(pts: i64, pcm: &[u8]) -> (i64, Vec<i16>) {
         (pts, pcm.as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s)).collect())
+    }
+
+    fn mixed(timelines: &mut [&mut Timeline], position: &mut i64, target_ms: i64) -> (i64, Vec<i16>) {
+        mix(timelines, position, target_ms * PER_MS, 100, samples).unwrap()
     }
 
     fn values(ms: i64) -> usize {
@@ -1049,7 +1064,7 @@ mod tests {
         let mut timeline = Timeline::at(0);
         let mut position = 0;
         assert_eq!(mixed(&mut [&mut timeline], &mut position, 900).1.len(), values(900));
-        assert!(mix(&mut [&mut timeline], &mut position, 905 * PER_MS, 100).is_none());
+        assert!(mix(&mut [&mut timeline], &mut position, 905 * PER_MS, 100, samples).is_none());
         timeline.push(990 * MS, &tone(10, 1));
         let (pts, pcm) = mixed(&mut [&mut timeline], &mut position, 905);
         assert_eq!((pts, pcm.len()), (900 * MS, values(100)));
@@ -1073,12 +1088,12 @@ mod tests {
     fn a_lane_plays_at_its_volume_and_clips() {
         let mut timeline = Timeline::at(0);
         timeline.push(0, &tone(10, 1000));
-        let quiet = mix(&mut [&mut timeline], &mut 0, 0, 50).unwrap().1;
-        assert!(quiet.as_chunks::<2>().0.iter().all(|&s| i16::from_le_bytes(s) == 500));
+        let quiet = mix(&mut [&mut timeline], &mut 0, 0, 50, samples).unwrap().1;
+        assert!(quiet.iter().all(|&s| s == 500));
         let mut timeline = Timeline::at(0);
         timeline.push(0, &tone(10, -20_000));
-        let loud = mix(&mut [&mut timeline], &mut 0, 0, 200).unwrap().1;
-        assert!(loud.as_chunks::<2>().0.iter().all(|&s| i16::from_le_bytes(s) == i16::MIN));
+        let loud = mix(&mut [&mut timeline], &mut 0, 0, 200, samples).unwrap().1;
+        assert!(loud.iter().all(|&s| s == i16::MIN));
     }
 
     #[test]
@@ -1102,6 +1117,39 @@ mod tests {
         let (pts, pcm) = mixed(&mut [&mut a, &mut b], &mut position, 0);
         assert_eq!((pts, pcm.len()), (20 * MS, values(10)));
         assert!(pcm.iter().all(|&s| s == 3));
+    }
+
+    #[test]
+    fn a_single_feed_reuses_its_pcm_even_if_encoding_fails() {
+        let mut position = 10 * PER_MS;
+        let mut timeline = Timeline::at(position);
+        let bytes = [i16::MIN, i16::MAX, -1, 0].map(i16::to_le_bytes).concat();
+        timeline.push(10 * MS, &bytes);
+        let buffer = timeline.pending.as_ptr();
+        let result = mix(&mut [&mut timeline], &mut position, 0, 100, |pts, pcm| {
+            assert_eq!(pts, 10 * MS);
+            assert_eq!(pcm, bytes);
+            assert_eq!(pcm.as_ptr(), buffer);
+            Err::<(), _>("encoder failed")
+        });
+        assert_eq!(result, Some(Err("encoder failed")));
+        assert_eq!(position, 10 * PER_MS + 2);
+        assert!(timeline.pending.is_empty());
+        assert_eq!(timeline.pending.as_ptr(), buffer);
+        assert!(mix(&mut [&mut timeline], &mut position, 0, 100, samples).is_none());
+        timeline.push(10 * MS, &[1, 0, 2, 0]);
+        assert_eq!(mixed(&mut [&mut timeline], &mut position, 0).1, [1, 2]);
+    }
+
+    #[test]
+    fn switching_to_one_feed_keeps_the_unmixed_tail_in_sync() {
+        let (mut a, mut b) = (Timeline::at(0), Timeline::at(0));
+        let mut position = 0;
+        a.push(0, &tone(20, -400));
+        b.push(0, &tone(10, 500));
+        assert_eq!(mixed(&mut [&mut a, &mut b], &mut position, 0), (0, vec![100; values(10)]));
+        assert_eq!(mixed(&mut [&mut a], &mut position, 0), (10 * MS, vec![-400; values(10)]));
+        assert_eq!(mixed(&mut [], &mut position, 30), (20 * MS, vec![0; values(10)]));
     }
 
     #[test]
