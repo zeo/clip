@@ -33,21 +33,40 @@ pub fn tracks(path: &Path) -> std::result::Result<Vec<(String, Vec<u8>)>, String
 /// Hands `each` the audio tracks of a clip one at a time, like `tracks`, so only one is held at once.
 pub fn each_track(
     path: &Path,
+    each: impl FnMut(String, Vec<u8>) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    read_tracks(path, None, &[], each)
+}
+
+fn read_tracks(
+    path: &Path,
+    spans: Option<&[(i64, i64)]>,
+    tracks: &[usize],
     mut each: impl FnMut(String, Vec<u8>) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let names = crate::save::probe(path).map(|probe| probe.tracks).unwrap_or_default();
     let unreadable = |e: windows::core::Error| format!("can't read the clip's audio: {}", e.message());
     let reader = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) }.map_err(unreadable)?;
-    for (i, stream) in unsafe { audio_streams(&reader, path) }.map_err(unreadable)?.into_iter().enumerate() {
-        let pcm = decode(&reader, stream).map_err(unreadable)?;
+    let streams = unsafe { audio_streams(&reader, path) }.map_err(unreadable)?;
+    let invalid = tracks.iter().find(|&&i| i >= streams.len());
+    for (i, stream) in streams.into_iter().enumerate() {
+        // Still decode every lane: a read error takes precedence over an invalid selection.
+        let keep = spans.map(|cuts| if invalid.is_none() && tracks.contains(&i) { cuts } else { &[] });
+        let pcm = decode(&reader, stream, keep).map_err(unreadable)?;
         let name = names.get(i).filter(|name| !name.is_empty()).cloned();
         each(name.unwrap_or_else(|| format!("track {}", i + 1)), pcm)?;
+    }
+    if let Some(i) = invalid {
+        return Err(format!("the clip has no track {i}"));
     }
     Ok(())
 }
 
-fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
+fn decode(reader: &IMFSourceReader, stream: u32, spans: Option<&[(i64, i64)]>) -> Result<Vec<u8>> {
     unsafe { reader.SetCurrentMediaType(stream, None, &audio_type(MFAudioFormat_PCM)?)? };
+    if let Some(spans) = spans {
+        return kept_samples(spans, |put| each_sample(reader, stream, put));
+    }
     let mut pcm = Vec::new();
     each_sample(reader, stream, |time, data| {
         let at = (time.max(0) * RATE as i64 / SECOND) as usize * BLOCK;
@@ -57,6 +76,44 @@ fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
         pcm.extend_from_slice(data);
     })?;
     Ok(pcm)
+}
+
+fn pcm_bytes(t: i64) -> usize {
+    (t * RATE as i64 / SECOND) as usize * BLOCK
+}
+
+/// Keep the cut as packets arrive. Pad the silent tail only after all tracks decode successfully.
+fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>) -> Result<Vec<u8>> {
+    let mut length = 0;
+    let mut cuts = Vec::with_capacity(spans.len());
+    for &(first, span) in spans {
+        let (from, size) = (pcm_bytes(first), pcm_bytes(span));
+        cuts.push((from, from + size, length));
+        length += size;
+    }
+    // Output offsets preserve the requested order, even when cuts overlap or repeat.
+    cuts.sort_unstable();
+    let mut pending = cuts.as_slice();
+    let mut kept = Vec::new();
+    let mut end = 0;
+    read(&mut |time, data| {
+        let start = end.max(pcm_bytes(time.max(0)));
+        end = start + data.len();
+        while pending.first().is_some_and(|&(_, to, _)| to <= start) {
+            pending = &pending[1..];
+        }
+        for &(from, to, out) in pending.iter().take_while(|&&(from, _, _)| from < end) {
+            let (lo, hi) = (start.max(from), end.min(to));
+            if lo < hi {
+                let dest = out + (lo - from)..out + (hi - from);
+                if kept.len() < dest.end {
+                    kept.resize(dest.end, 0);
+                }
+                kept[dest].copy_from_slice(&data[lo - start..hi - start]);
+            }
+        }
+    })?;
+    Ok(kept)
 }
 
 /// The reader's audio streams in the file's track order. The mpeg-4 source numbers its streams in
@@ -234,20 +291,26 @@ pub fn trim(
         return Err("there are no frames between the start and the end".into());
     }
     // A muted export needs no PCM, even when the source has hours of audio.
-    let all = if tracks.is_empty() { Vec::new() } else { self::tracks(source)? };
-    let chosen: Vec<&(String, Vec<u8>)> = tracks
-        .iter()
-        .map(|&i| all.get(i).ok_or(format!("the clip has no track {i}")))
-        .collect::<std::result::Result<_, _>>()?;
-    let span = |pcm: &[u8]| heard(pcm, &spans);
-    let lanes: Vec<(String, Vec<u8>)> = match (mix, chosen.as_slice()) {
-        (_, []) => Vec::new(),
-        (true, [_, _, ..]) => {
-            let parts: Vec<Vec<u8>> = chosen.iter().map(|(_, pcm)| span(pcm)).collect();
-            let name = chosen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" + ");
-            vec![(name, sum(&parts))]
+    let mut all = Vec::new();
+    if !tracks.is_empty() {
+        read_tracks(source, Some(&spans), tracks, |name, pcm| {
+            all.push((name, pcm));
+            Ok(())
+        })?;
+        let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
+        for &i in tracks {
+            all[i].1.resize(length, 0);
         }
-        _ => chosen.iter().map(|(name, pcm)| (name.clone(), span(pcm))).collect(),
+    }
+    let chosen: Vec<_> = tracks.iter().map(|&i| &all[i]).collect();
+    let mixed;
+    let lanes = if mix && chosen.len() > 1 {
+        let parts: Vec<_> = chosen.iter().map(|(_, pcm)| pcm.as_slice()).collect();
+        let name = chosen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" + ");
+        mixed = (name, sum(&parts));
+        vec![&mixed]
+    } else {
+        chosen
     };
     let audio = lanes
         .iter()
@@ -403,8 +466,8 @@ pub fn picture(media: &IMFMediaType) -> Result<(u32, u32)> {
     }
 }
 
-fn sum(parts: &[Vec<u8>]) -> Vec<u8> {
-    let length = parts.iter().map(Vec::len).max().unwrap_or(0);
+fn sum(parts: &[&[u8]]) -> Vec<u8> {
+    let length = parts.iter().map(|part| part.len()).max().unwrap_or(0);
     let mut total = vec![0i32; length / 2];
     for part in parts {
         for (total, sample) in total.iter_mut().zip(part.as_chunks::<2>().0) {
@@ -642,6 +705,27 @@ mod tests {
     }
 
     #[test]
+    fn cut_audio_matches_full_decode_across_gaps_repeats_and_overlaps() {
+        let frame = |n: i64| (n * SECOND + RATE as i64 - 1) / RATE as i64;
+        let cuts = [(frame(7), frame(4)), (0, frame(8)), (frame(2), frame(3)), (0, frame(8))];
+        let mut kept = kept_samples(&cuts, |put| {
+            put(-1, &[1; BLOCK * 3]);
+            put(frame(2), &[2; BLOCK * 2]);
+            put(frame(7), &[3; BLOCK * 2]);
+            Ok(())
+        })
+        .unwrap();
+        let full = [&[1; BLOCK * 3][..], &[2; BLOCK * 2], &[0; BLOCK * 2], &[3; BLOCK * 2]].concat();
+        kept.resize(cuts.iter().map(|&(_, span)| pcm_bytes(span)).sum(), 0);
+        assert_eq!(kept, heard(&full, &cuts));
+        let late = kept_samples(&[(0, frame(1))], |put| {
+            put(0, &[1; BLOCK * 3]);
+            Err(E_FAIL.into())
+        });
+        assert_eq!(late.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
     fn peaks_take_the_loudest_sample_of_each_stretch_and_pad_a_short_track() {
         let pcm = |samples: &[i16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
         let frames = pcm(&[0, 16384, -100, 50, i16::MIN, 0, 1, 2, 3, 4, 5, 6]);
@@ -652,7 +736,7 @@ mod tests {
     #[test]
     fn a_mix_adds_the_tracks_and_clamps() {
         let pcm = |samples: &[i16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
-        assert_eq!(sum(&[pcm(&[100, 30000, -30000]), pcm(&[-50, 30000])]), pcm(&[50, i16::MAX, -30000]));
+        assert_eq!(sum(&[&pcm(&[100, 30000, -30000]), &pcm(&[-50, 30000])]), pcm(&[50, i16::MAX, -30000]));
     }
 
     #[test]
