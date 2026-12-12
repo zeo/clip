@@ -267,6 +267,7 @@ struct Shared {
     meter: Mutex<Option<crate::cost::Meter>>,
     /// why the valve games can't be heard, if they can't
     deaf: Option<String>,
+    league: crate::events::LeagueWatch,
     /// files that couldn't be read at start, for the window to say once
     damaged: Mutex<Vec<String>>,
     /// the last update check and the installer to update with
@@ -476,8 +477,8 @@ fn start_up(app: &AppHandle, name: &str, identifier: &str, restarted: bool) -> R
     }
     let open_on_start = settings.lock().expect("settings poisoned").open_on_start;
     let recorder = recorder.recv().map_err(|e| e.to_string())?;
-    let send = move |game: &'static crate::events::Game, play: String| {
-        if heard.send((game, play)).is_ok() {
+    let send = move |play| {
+        if heard.send(play).is_ok() {
             post(recorder, WM_PLAY, 0);
         }
     };
@@ -485,22 +486,20 @@ fn start_up(app: &AppHandle, name: &str, identifier: &str, restarted: bool) -> R
         Ok(listener) => {
             let settings = settings.clone();
             let token = move || settings.lock().expect("settings poisoned").gsi_token.clone();
-            crate::events::listen(listener, token, send.clone());
+            let send = send.clone();
+            crate::events::listen(listener, token, move |game, play| {
+                send(crate::events::Highlight::valve(game, play));
+            });
             None
         }
         Err(e) => Some(format!("port {} is taken: {e}", crate::events::PORT)),
     };
-    {
-        let (settings, status) = (settings.clone(), status.clone());
-        let league = crate::events::game("league").expect("league is listed");
-        crate::events::watch_league(
-            move || {
-                status.lock().expect("status poisoned").exe == league.exe
-                    && settings.lock().expect("settings poisoned").auto.iter().any(|id| id == league.id)
-            },
-            send,
-        );
-    }
+    let league = {
+        let status = status.clone();
+        let game = crate::events::game("league").expect("league is listed");
+        crate::events::watch_league(move || status.lock().expect("status poisoned").exe == game.exe, send)
+    };
+    league.apply(&settings.lock().expect("settings poisoned").auto);
     let update = Arc::new(Mutex::new((Update::default(), None)));
     match cfg!(debug_assertions) {
         true => update.lock().expect("update poisoned").0.error = "a dev build doesn't update".into(),
@@ -538,6 +537,7 @@ fn start_up(app: &AppHandle, name: &str, identifier: &str, restarted: bool) -> R
         recorder,
         meter: Mutex::default(),
         deaf,
+        league,
         damaged: Mutex::new(damaged),
         update,
         offered: Mutex::default(),
@@ -855,7 +855,7 @@ fn record(
     status: &Mutex<Status>,
     (marks, marks_file, thumbs): &Library,
     ready: mpsc::Sender<u32>,
-    plays: mpsc::Receiver<(&'static crate::events::Game, String)>,
+    plays: mpsc::Receiver<crate::events::Highlight>,
 ) {
     let mut msg = MSG::default();
     // the queue has to exist before anything is posted to it
@@ -1231,11 +1231,9 @@ fn record(
                     let settings = settings.lock().expect("settings poisoned");
                     (settings.auto.clone(), settings.auto_before, settings.auto_after)
                 };
-                for (game, play) in plays.try_iter() {
+                for play in plays.try_iter() {
                     // a play only counts in its own game's recording, while that game is switched on
-                    let Some(recording) =
-                        current.as_ref().ok().filter(|r| r.exe == game.exe && on.iter().any(|id| id == game.id))
-                    else {
+                    let Some(recording) = current.as_ref().ok().filter(|r| play.applies(&r.exe, &on)) else {
                         continue;
                     };
                     let (now, at) = (Instant::now(), recording.session.clock.now());
@@ -1253,7 +1251,7 @@ fn record(
                     });
                     clip.marks.push(at);
                     clip.due = now + Duration::from_secs(after as u64);
-                    clip.play = play;
+                    clip.play = play.name;
                 }
                 None
             }
@@ -1751,6 +1749,7 @@ fn apply(app: &AppHandle, shared: &Shared, mut settings: Settings, sgdb: Option<
         let mut current = shared.settings.lock().expect("settings poisoned");
         let changed = (current.records_differently(&settings), current.hotkeys != settings.hotkeys);
         *current = settings;
+        shared.league.apply(&current.auto);
         changed
     };
     if rebind {

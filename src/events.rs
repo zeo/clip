@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -249,33 +250,105 @@ fn read(stream: TcpStream, token: &str) -> Option<(&'static Game, Value)> {
     Some((game?, post.filter(|_| heard)?))
 }
 
-/// Asks league for new events every second while `playing` says it's the game being recorded.
+/// An event waiting for the recorder. A League read or message from a previous
+/// enabled interval must not become eligible again after a quick off/on.
+pub struct Highlight {
+    game: &'static Game,
+    pub name: String,
+    league: Option<Weak<()>>,
+}
+
+impl Highlight {
+    pub fn valve(game: &'static Game, name: String) -> Self {
+        Self { game, name, league: None }
+    }
+
+    pub fn applies(&self, exe: &str, on: &[String]) -> bool {
+        self.game.exe == exe
+            && on.iter().any(|id| id == self.game.id)
+            && self.league.as_ref().is_none_or(|run| run.strong_count() != 0)
+    }
+}
+
+/// Only the current setting owns a strong reference. Revoking it also invalidates
+/// reads in flight and highlights already queued on the recorder.
+pub struct LeagueWatch {
+    enabled: Mutex<Option<Arc<()>>>,
+    changed: mpsc::Sender<Weak<()>>,
+}
+
+impl LeagueWatch {
+    fn new() -> (Self, mpsc::Receiver<Weak<()>>) {
+        let (changed, changes) = mpsc::channel();
+        (Self { enabled: Mutex::default(), changed }, changes)
+    }
+
+    pub fn apply(&self, auto: &[String]) {
+        let on = auto.iter().any(|id| id == "league");
+        let mut current = self.enabled.lock().expect("league switch poisoned");
+        if current.is_some() != on {
+            *current = on.then(|| Arc::new(()));
+            let _ = self.changed.send(current.as_ref().map(Arc::downgrade).unwrap_or_default());
+        }
+    }
+}
+
+/// Asks league for new events every second while enabled and recording the game.
 pub fn watch_league(
     playing: impl Fn() -> bool + Send + 'static,
-    send: impl Fn(&'static Game, String) + Send + 'static,
-) {
+    send: impl Fn(Highlight) + Send + 'static,
+) -> LeagueWatch {
+    let (watch, changes) = LeagueWatch::new();
     std::thread::spawn(move || {
-        let game = game("league").expect("league is listed");
-        let mut seen = None;
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let read = || -> Option<(Value, Value)> {
-                let me =
-                    serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/activeplayername"), None).ok()?).ok()?;
-                let events =
-                    serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/eventdata"), None).ok()?).ok()?;
-                Some((me, events))
-            };
-            match playing().then(read).flatten() {
-                Some((Value::String(me), events)) => {
-                    for play in league(&mut seen, &me, &events) {
-                        send(game, play);
-                    }
-                }
-                _ => seen = None,
-            }
-        }
+        let read = || -> Option<(Value, Value)> {
+            let me =
+                serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/activeplayername"), None).ok()?).ok()?;
+            let events = serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/eventdata"), None).ok()?).ok()?;
+            Some((me, events))
+        };
+        league_polls(changes, Duration::from_secs(1), || playing().then(read).flatten(), send);
     });
+    watch
+}
+
+fn league_polls(
+    changes: mpsc::Receiver<Weak<()>>,
+    interval: Duration,
+    read: impl Fn() -> Option<(Value, Value)>,
+    send: impl Fn(Highlight),
+) {
+    let game = game("league").expect("league is listed");
+    let mut run = Weak::new();
+    let mut seen = None;
+    loop {
+        // With the switch off, wait indefinitely. Enabling takes a fresh baseline
+        // immediately, even when the change arrived before the worker started.
+        let change = if run.strong_count() == 0 {
+            let Ok(next) = changes.recv() else { return };
+            Some(next)
+        } else {
+            match changes.recv_timeout(interval) {
+                Ok(next) => Some(next),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        if let Some(next) = change {
+            run = next;
+            seen = None;
+        }
+        if run.strong_count() == 0 {
+            continue;
+        }
+        match read() {
+            Some((Value::String(me), events)) if run.strong_count() != 0 => {
+                for name in league(&mut seen, &me, &events) {
+                    send(Highlight { game, name, league: Some(run.clone()) });
+                }
+            }
+            _ => seen = None,
+        }
+    }
 }
 
 /// The highlights among events newer than `seen`. The first look at a match only takes note of
@@ -360,6 +433,79 @@ mod tests {
         assert_eq!(plays.dota(&post(4), at(60)), None);
         assert_eq!(plays.dota(&post(7), at(61)), Some("ultra kill".into()));
         assert_eq!(plays.dota(&post(8), at(62)), Some("rampage".into()));
+    }
+
+    #[test]
+    fn league_toggles_drop_late_reads_and_queued_plays_without_replaying_history() {
+        let on = ["league".to_string()];
+        let exe = game("league").unwrap().exe;
+        let (watch, changes) = LeagueWatch::new();
+        watch.apply(&on); // enabled before the worker starts
+        let (ask, requests) = mpsc::channel();
+        let (reply, responses) = mpsc::channel::<u64>();
+        let (heard, highlights) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            let read = || {
+                ask.send(()).unwrap();
+                let id = responses.recv_timeout(limit).unwrap();
+                Some((json!("Tux"), json!({"Events":[{"EventID":id,"EventName":"Ace","Acer":"Tux"}]})))
+            };
+            league_polls(changes, Duration::ZERO, read, |play| heard.send(play).unwrap());
+        });
+        let requested = || requests.recv_timeout(limit).unwrap();
+        requested();
+        reply.send(1).unwrap();
+        requested();
+        assert!(highlights.try_recv().is_err(), "the initial baseline isn't a play");
+        watch.apply(&on); // unrelated settings edits must not reset the baseline
+        reply.send(2).unwrap();
+        requested();
+        let queued = highlights.try_recv().unwrap();
+        assert!(queued.applies(exe, &on));
+        assert!(!queued.applies(exe, &[]));
+        watch.apply(&[]);
+        watch.apply(&on);
+        assert!(!queued.applies(exe, &on));
+        reply.send(3).unwrap(); // the previous interval's in-flight response
+        requested();
+        reply.send(4).unwrap(); // new baseline
+        requested();
+        assert!(highlights.try_recv().is_err());
+        reply.send(5).unwrap();
+        requested();
+        let next = highlights.try_recv().unwrap();
+        assert!(next.applies(exe, &on));
+        assert_eq!(next.name, "ace");
+        watch.apply(&[]);
+        reply.send(6).unwrap();
+        drop(watch);
+        worker.join().unwrap();
+        assert!(highlights.try_recv().is_err());
+        assert!(!next.applies(exe, &on));
+    }
+
+    #[test]
+    fn league_skips_revoked_switches_even_before_the_worker_starts() {
+        let (watch, changes) = LeagueWatch::new();
+        for _ in 0..32 {
+            watch.apply(&["league".into()]);
+            watch.apply(&[]);
+        }
+        drop(watch);
+        league_polls(changes, Duration::ZERO, || panic!("disabled read"), |_| panic!("disabled play"));
+    }
+
+    #[test]
+    fn valve_plays_still_need_their_own_active_game_and_switch() {
+        for id in ["cs2", "dota2"] {
+            let game = game(id).unwrap();
+            let play = Highlight::valve(game, "play".into());
+            let on = [id.to_string()];
+            assert!(play.applies(game.exe, &on));
+            assert!(!play.applies("other.exe", &on));
+            assert!(!play.applies(game.exe, &[]));
+        }
     }
 
     #[test]
