@@ -58,7 +58,10 @@ export async function gif(src: string, cut: Cut, progress: (pct: number) => void
     for (;;) {
       const { edge, fps } = RUNGS[rung];
       const out = await encode(video, cut, edge, fps, progress, cancelled);
-      if (!cut.fit || out.length <= cut.fit) return out;
+      if (!cut.fit || out.length <= cut.fit) {
+        progress(100);
+        return out;
+      }
       const rate = (r: (typeof RUNGS)[number]) => r.fps * r.edge * r.edge;
       const room = (rate(RUNGS[rung]) * cut.fit) / out.length;
       if (rung === RUNGS.length - 1) {
@@ -86,7 +89,12 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   const pen = canvas.getContext('2d', { willReadFrequently: true })!;
   pen.imageSmoothingQuality = 'high';
 
-  const count = Math.max(1, Math.floor((cut.end - cut.start) * fps));
+  // Keep the cut's end in GIF centiseconds, even between sample times.
+  const ticks = (frame: number) => Math.round((100 * frame) / fps);
+  const duration = Math.max(2, Math.round(100 * (cut.end - cut.start)));
+  let count = Math.max(1, Math.ceil((cut.end - cut.start) * fps));
+  // Players often stretch 0 or 1 tick to 100 ms. Hold the previous frame for that tail instead.
+  if (count > 1 && duration - ticks(count - 1) < 2) count--;
   const frames: Uint16Array[] = [];
   // like ffmpeg's stats_mode=diff, the palette goes to what moves
   const counts = new Uint32Array(1 << 15);
@@ -140,9 +148,9 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   let since = 0;
   const flush = (upto: number) => {
     if (!pending) return;
-    const delay = Math.round((100 * upto) / fps) - Math.round((100 * since) / fps);
+    const delay = (upto === count ? duration : ticks(upto)) - ticks(since);
     out.put(0x21, 0xf9, 4, 0x05);
-    out.word(Math.max(2, delay));
+    out.word(delay);
     out.put(CLEAR, 0, 0x2c);
     out.word(pending.left);
     out.word(pending.top);
@@ -169,6 +177,7 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
       }
     }
     frames[i] = new Uint16Array(0);
+    progress(80 + Math.floor((20 * i) / frames.length));
     if (right < 0) continue;
     const w = right - left + 1;
     const h = bottom - top + 1;
@@ -182,7 +191,6 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
     }
     flush(i);
     pending = { left, top, w, h, data };
-    progress(80 + Math.round((20 * (i + 1)) / frames.length));
   }
   flush(frames.length);
   out.put(0x3b);
