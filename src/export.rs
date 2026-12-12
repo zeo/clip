@@ -233,7 +233,8 @@ pub fn trim(
     if video.is_empty() {
         return Err("there are no frames between the start and the end".into());
     }
-    let all = self::tracks(source)?;
+    // A muted export needs no PCM, even when the source has hours of audio.
+    let all = if tracks.is_empty() { Vec::new() } else { self::tracks(source)? };
     let chosen: Vec<&(String, Vec<u8>)> = tracks
         .iter()
         .map(|&i| all.get(i).ok_or(format!("the clip has no track {i}")))
