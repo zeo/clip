@@ -403,9 +403,9 @@ pub type Shots = Arc<Mutex<Vec<mpsc::Sender<std::result::Result<Still, String>>>
 
 impl Still {
     /// Opaque 8 bit BGRA. Hdr frames keep sdr white as white, and anything brighter clips.
-    pub fn bgra(&self) -> Vec<u8> {
+    pub fn into_bgra(self) -> Vec<u8> {
         if !self.hdr {
-            let mut out = self.data.clone();
+            let mut out = self.data;
             out.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
             return out;
         }
@@ -546,13 +546,15 @@ pub fn record(
         if let Some(frame) = newest {
             let content = frame.ContentSize()?;
             let content = (content.Width as u32, content.Height as u32);
-            let waiting = std::mem::take(&mut *shots.lock().expect("shots poisoned"));
-            if !waiting.is_empty() {
+            let mut waiting = std::mem::take(&mut *shots.lock().expect("shots poisoned"));
+            if let Some(last) = waiting.pop() {
                 let white = if pipeline.display.hdr { pipeline.display.sdr_white } else { 80.0 };
                 let taken = still(&texture(&frame)?, content, white).map_err(|e| e.to_string());
+                // Keep request order, but move the frame to the last (usually only) waiter.
                 for waiter in waiting {
                     let _ = waiter.send(taken.clone());
                 }
+                let _ = last.send(taken);
             }
             last = Some(pipeline.convert(&texture(&frame)?, content, format.fps)?);
             let _ = frame.Close();
@@ -575,12 +577,15 @@ mod tests {
     #[test]
     fn stills_come_out_opaque_bgra() {
         let sdr = Still { width: 1, height: 1, hdr: false, white: 80.0, data: vec![10, 20, 30, 0] };
-        assert_eq!(sdr.bgra(), [10, 20, 30, 255]);
+        let buffer = sdr.data.as_ptr();
+        let pixels = sdr.into_bgra();
+        assert_eq!(pixels, [10, 20, 30, 255]);
+        assert_eq!(pixels.as_ptr(), buffer);
         // scRGB red at sdr white, green at half of it, blue past it, as r, g, b, a halves
         let halves = [0x3c00u16, 0x3800, 0x4400, 0x3c00];
         let data = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
         let hdr = Still { width: 1, height: 1, hdr: true, white: 80.0, data };
-        let [b, g, r, a] = hdr.bgra()[..] else { panic!("one pixel") };
+        let [b, g, r, a] = hdr.into_bgra()[..] else { panic!("one pixel") };
         assert_eq!((b, r, a), (255, 255, 255));
         assert!(g.abs_diff(188) <= 1, "half of white is sRGB 188, got {g}");
         assert_eq!(half(0xc000), -2.0);

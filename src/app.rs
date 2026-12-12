@@ -1089,17 +1089,14 @@ fn record(
         let taken = recording.session.still().and_then(|still| {
             std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
             let out = free(&dir, "", "png");
-            focus::png(still.width, still.height, &still.bgra(), &out).map_err(|e| e.to_string())?;
+            let (width, height) = (still.width, still.height);
+            focus::png(width, height, &still.into_bgra(), &out).map_err(|e| e.to_string())?;
             wrote(marks, marks_file, &out);
-            Ok(still)
+            Ok((width, height))
         });
         match taken {
-            Ok(still) => {
-                feedback(
-                    format!("Screenshot of {} saved, {}x{}", recording.app, still.width, still.height),
-                    false,
-                    recording.window,
-                );
+            Ok((width, height)) => {
+                feedback(format!("Screenshot of {} saved, {width}x{height}", recording.app), false, recording.window);
                 app.emit("clips", ());
             }
             Err(e) => feedback(format!("Screenshot not saved: {e}"), true, recording.window),
