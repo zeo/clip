@@ -389,16 +389,19 @@ pub fn settle(folder: &Path) -> Vec<PathBuf> {
     let mut recovered = Vec::new();
     for part in parts {
         let out = part.with_extension("");
-        let rebuilt = lower(&part).ends_with(&format!(".mp4{PART}"))
-            && !out.exists()
-            && crate::save::recover(&part).is_ok()
-            && std::fs::rename(&part, &out).is_ok();
-        match rebuilt {
-            true => recovered.push(out),
-            false => {
-                let _ = std::fs::remove_file(part);
+        if lower(&part).ends_with(&format!(".mp4{PART}")) {
+            match crate::save::recover(&part) {
+                Ok(()) => {
+                    if matches!(out.try_exists(), Ok(false)) && std::fs::rename(&part, &out).is_ok() {
+                        recovered.push(out);
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::InvalidData => continue,
+                Err(_) => {}
             }
         }
+        let _ = std::fs::remove_file(part);
     }
     let (kept, lost): (Vec<PathBuf>, Vec<PathBuf>) =
         originals.into_iter().partition(|path| path.with_extension("").exists());
@@ -496,6 +499,32 @@ mod tests {
         assert!(download.exists(), "another app's download stays");
         assert!(!original.exists() && game.join("c.mp4").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settle_retries_a_recording_after_a_conflict_or_a_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = std::env::temp_dir().join(format!("clip-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join(format!("a.mp4{PART}"));
+        let out = dir.join("a.mp4");
+        let data = b"\0\0\0\x08moov";
+        std::fs::write(&part, data).unwrap();
+        std::fs::write(&out, "original").unwrap();
+        assert!(settle(&dir).is_empty());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "original");
+        std::fs::remove_file(&out).unwrap();
+        for share in [FILE_SHARE_DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE] {
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(share.0).open(&part).unwrap();
+            assert!(settle(&dir).is_empty());
+            drop(lock);
+            assert_eq!(std::fs::read(&part).unwrap(), data);
+        }
+        assert_eq!(settle(&dir), std::slice::from_ref(&out));
+        assert_eq!(std::fs::read(out).unwrap(), data);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

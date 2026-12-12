@@ -161,7 +161,7 @@ impl Writer {
             Sink::Media { sink, .. } => unsafe { sink.Finalize() },
             Sink::Own(mut own) => own.flush().map_err(|e| Error::new(E_WRITE, e.to_string())),
         };
-        let done = closed
+        closed
             .and_then(|()| match self.fragments {
                 true => defragment(&self.partial).map_err(|e| Error::new(E_LABEL, e.to_string())),
                 false => Ok(()),
@@ -172,11 +172,7 @@ impl Writer {
                     let _ = std::fs::remove_file(beside(&self.partial, kept));
                 }
                 std::fs::rename(&self.partial, &self.path).map_err(|e| Error::new(E_RENAME, e.to_string()))
-            });
-        if done.is_err() {
-            let _ = std::fs::remove_file(&self.partial);
-        }
-        done
+            })
     }
 }
 
@@ -447,10 +443,11 @@ fn label(path: &Path, names: &[&str], mastering: Option<Mastering>) -> std::io::
         file.write_all(&new)?;
         file.set_len(at + new.len() as u64)
     } else {
-        file.seek(SeekFrom::Start(at + 4))?;
-        file.write_all(b"free")?;
         file.seek(SeekFrom::End(0))?;
-        file.write_all(&new)
+        file.write_all(&new)?;
+        file.sync_data()?;
+        file.seek(SeekFrom::Start(at + 4))?;
+        file.write_all(b"free")
     }
 }
 
@@ -565,7 +562,7 @@ pub fn defragment(path: &Path) -> std::io::Result<()> {
     if !fragmented && moofs.is_empty() && at == len {
         return Ok(());
     }
-    if !fragmented || (moofs.is_empty() && !rebuilt) {
+    if !rebuilt && (!fragmented || moofs.is_empty()) {
         return Err(invalid());
     }
     if !rebuilt {
@@ -1006,6 +1003,39 @@ mod tests {
         max: 1000.0,
         average: 400.0,
     };
+
+    #[test]
+    fn a_failed_finish_keeps_the_recording_for_recovery() {
+        let partial = std::env::temp_dir().join(format!("clip-finish-{}.mp4.clip-part", std::process::id()));
+        // no such folder, so the final rename fails
+        let path = partial.with_extension("missing").join("clip.mp4");
+        std::fs::write(&partial, boxed(b"moov", &[])).unwrap();
+        let file = OpenOptions::new().write(true).open(&partial).unwrap();
+        let sink = Sink::Own(Fragments { file, sequence: 0, tracks: Vec::new() });
+        let writer = Writer { sink: Some(sink), fragments: true, base: 0, path, partial: partial.clone() };
+        assert_eq!(writer.finish(&[], None).unwrap_err().code(), E_RENAME);
+        recover(&partial).unwrap();
+        std::fs::remove_file(partial).unwrap();
+    }
+
+    #[test]
+    fn a_crash_before_freeing_the_old_moov_keeps_the_new_labels() {
+        let path = std::env::temp_dir().join(format!("clip-label-{}.mp4", std::process::id()));
+        let sound = boxed(b"mdia", &boxed(b"hdlr", &[0; 24]));
+        let tracks = [boxed(b"trak", &[]), boxed(b"trak", &sound)].concat();
+        let old = boxed(b"moov", &tracks);
+        let media = boxed(b"mdat", &[1, 2, 3]);
+        std::fs::write(&path, [old.clone(), media.clone()].concat()).unwrap();
+        label(&path, &["game"], None).unwrap();
+        let new = boxed(b"moov", &label_moov(&tracks, &["game"], None).unwrap());
+        let labelled = std::fs::read(&path).unwrap();
+        assert_eq!(&labelled[4..8], b"free");
+        std::fs::write(&path, [old, media, new.clone()].concat()).unwrap();
+        assert_eq!(moov_of(&path).unwrap(), new);
+        recover(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), labelled);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn labels_land_in_the_right_boxes() {
