@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use ceri::{AppHandle, CommandCall, MenuItem, NativeHandle, TrayConfig, TrayEvent, WindowConfig, WindowControl};
 use serde::{Deserialize, Serialize};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSION};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -28,8 +30,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, VK_F10, VK_F9,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, IsWindow, MessageBoxW, PeekMessageW, PostThreadMessageW,
-    SetTimer, MB_ICONERROR, MB_ICONHAND, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_TIMER,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, IsWindow, KillTimer, MessageBoxW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostThreadMessageW, SetTimer, MB_ICONERROR, MB_ICONHAND, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE,
+    QS_ALLINPUT, WM_APP, WM_HOTKEY, WM_TIMER,
 };
 
 use crate::art::{self, Art};
@@ -51,6 +54,7 @@ const WM_HOLD: u32 = WM_APP + 2;
 const WM_PAUSE: u32 = WM_APP + 3;
 // a game reported a big play, waiting in the plays channel
 const WM_PLAY: u32 = WM_APP + 4;
+const RECORDER_MS: u32 = 250;
 const WAITING: &str = "waiting for a game";
 const PAUSED: &str = "paused";
 const SAVE: usize = 1;
@@ -886,7 +890,7 @@ fn record(
         REWIND => Some((Action::Rewind, 0)),
         id => bound.borrow().get(id.wrapping_sub(HOTKEY)).map(|bound| (bound.hotkey.action, bound.hotkey.seconds)),
     };
-    unsafe { SetTimer(None, 0, 250, None) };
+    let mut timer = unsafe { SetTimer(None, 0, RECORDER_MS, None) };
     let media = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
         .and_then(|()| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) })
         .map_err(|e| e.to_string());
@@ -1154,7 +1158,7 @@ fn record(
             }
             report(&current);
         }
-        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+        if !recorder_message(&mut msg, &mut timer, paused.get(), taping.is_some()) {
             break;
         }
         // the notice's own paints and timers
@@ -1163,6 +1167,10 @@ fn record(
             continue;
         }
         if msg.message == WM_TIMER {
+            // KillTimer doesn't remove a tick already in the queue.
+            if msg.wParam.0 != timer {
+                continue;
+            }
             if let Some((why, window)) = current.as_ref().ok().and_then(|r| Some((r.session.dead()?, r.window))) {
                 crate::log::write(format_args!("recording ended on its own: {why}"));
                 if revive(&mut revived, Instant::now()) {
@@ -1403,6 +1411,27 @@ fn record(
             report(&current);
         }
     }
+}
+
+/// Paused recorders only need posted messages, except for a long recording's last pull
+/// and finish after the session drops. The notice owns a separate window timer.
+fn recorder_message(msg: &mut MSG, timer: &mut usize, paused: bool, taping: bool) -> bool {
+    if paused && !taping {
+        if *timer != 0 && unsafe { KillTimer(None, *timer) }.is_ok() {
+            *timer = 0;
+        }
+    } else if *timer == 0 {
+        *timer = unsafe { SetTimer(None, 0, RECORDER_MS, None) };
+        // If Windows can't allocate a new timer on resume, still follow games and retry.
+        if *timer == 0
+            && unsafe { MsgWaitForMultipleObjectsEx(None, RECORDER_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+                == WAIT_TIMEOUT
+        {
+            *msg = MSG { message: WM_TIMER, ..Default::default() };
+            return true;
+        }
+    }
+    unsafe { GetMessageW(msg, None, 0, 0) }.0 > 0
 }
 
 /// Whether a session that ended on its own starts again, which it does three times a minute at most.
@@ -2491,6 +2520,28 @@ mod tests {
         assert_eq!(due(first, first + 20 * s, buffer), first + 28 * s);
         assert_eq!(due(first, first + 29 * s, buffer), first + 29 * s);
         assert_eq!(due(first, first, 10 * s), first + 5 * s);
+    }
+
+    #[test]
+    fn pause_keeps_the_last_tape_tick_and_resume_rearms_the_recorder() {
+        let mut msg = MSG::default();
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+        let mut timer = 0;
+        let mut step = |paused, taping| {
+            // A posted message must still wake the paused recorder with no timer.
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_PAUSE, WPARAM(0), LPARAM(0)) }.unwrap();
+            assert!(recorder_message(&mut msg, &mut timer, paused, taping));
+            assert_eq!(msg.message, WM_PAUSE);
+            timer
+        };
+        let active = step(false, false);
+        assert_ne!(active, 0);
+        assert_eq!(step(false, true), active);
+        assert_eq!(step(true, true), active);
+        assert_eq!(step(true, false), 0);
+        assert_eq!(step(true, false), 0);
+        assert_ne!(step(false, false), 0);
+        assert_eq!(step(true, false), 0);
     }
 
     #[test]
