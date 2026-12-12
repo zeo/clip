@@ -68,6 +68,10 @@ pub unsafe fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Result<Vec
         .filter(|(_, media)| media.GetGUID(&MF_MT_MAJOR_TYPE).is_ok_and(|major| major == MFMediaType_Audio))
         .map(|(i, _)| i)
         .collect();
+    // A single stream is already in order. Don't read its entire compressed track before decoding it.
+    if found.len() < 2 {
+        return Ok(found);
+    }
     let tracks = crate::save::frame_sizes(path).unwrap_or_default();
     Ok(in_track_order(&found, &stream_frame_sizes(reader, &found)?, &tracks))
 }
