@@ -13,29 +13,25 @@ const RUNGS = [
   { edge: 320, fps: 10 }
 ];
 const CLEAR = 255;
+// The LZW dictionary assigns at most 3838 phrases between clears. Keep the table under half full.
+const TABLE_BITS = 13;
 // 4x4 ordered dither, a fixed pattern keeps still areas the same from frame to frame
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v - 7.5) * 1.2);
 
 class Bytes {
-  data = new Uint8Array(1 << 20);
+  data = new Uint8Array(1 << 16);
   length = 0;
-  room(n: number) {
-    if (this.length + n <= this.data.length) return;
-    const grown = new Uint8Array(Math.max(this.data.length * 2, this.length + n));
-    grown.set(this.data);
-    this.data = grown;
-  }
   byte(b: number) {
-    this.room(1);
+    if (this.length === this.data.length) {
+      // Cap spare capacity for large clips instead of doubling past tens of MiB.
+      const grown = new Uint8Array(this.length + Math.min(this.length, 8 << 20));
+      grown.set(this.data);
+      this.data = grown;
+    }
     this.data[this.length++] = b;
   }
   put(...bytes: number[]) {
     for (const b of bytes) this.byte(b);
-  }
-  bytes(bytes: Uint8Array) {
-    this.room(bytes.length);
-    this.data.set(bytes, this.length);
-    this.length += bytes.length;
   }
   word(n: number) {
     this.put(n & 255, n >> 8);
@@ -95,7 +91,12 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   let count = Math.max(1, Math.ceil((cut.end - cut.start) * fps));
   // Players often stretch 0 or 1 tick to 100 ms. Hold the previous frame for that tail instead.
   if (count > 1 && duration - ticks(count - 1) < 2) count--;
-  const frames: Uint16Array[] = [];
+  // Keep the first frame and only the rows spanning changed pixels thereafter.
+  const frames: { top: number; keys: Uint16Array }[] = [];
+  const screen = new Uint16Array(width * height);
+  // One lookup per channel for each of the 16 positions in the dither pattern.
+  const quant = new Uint8Array(16 * 256);
+  for (let i = 0; i < quant.length; i++) quant[i] = Math.min(31, Math.max(0, ((i & 255) + BAYER[i >> 8]) >> 3));
   // like ffmpeg's stats_mode=diff, the palette goes to what moves
   const counts = new Uint32Array(1 << 15);
   for (let i = 0; i < count; i++) {
@@ -103,18 +104,25 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
     await seek(video, Math.min(cut.start + i / fps, cut.end - 0.001));
     pen.drawImage(video, sx, 0, sw, video.videoHeight, 0, 0, width, height);
     const rgba = pen.getImageData(0, 0, width, height).data;
-    const keys = new Uint16Array(width * height);
-    const before = frames[i - 1];
+    let top = height;
+    let end = 0;
     for (let y = 0, p = 0; y < height; y++) {
+      let changed = false;
       for (let x = 0; x < width; x++, p++) {
-        const d = BAYER[((y & 3) << 2) | (x & 3)];
-        const q = (v: number) => Math.min(31, Math.max(0, (v + d) >> 3));
-        const key = (q(rgba[p * 4]) << 10) | (q(rgba[p * 4 + 1]) << 5) | q(rgba[p * 4 + 2]);
-        keys[p] = key;
-        if (!before || before[p] !== key) counts[key]++;
+        const d = ((y & 3) << 10) | ((x & 3) << 8);
+        const key = (quant[d | rgba[p * 4]] << 10) | (quant[d | rgba[p * 4 + 1]] << 5) | quant[d | rgba[p * 4 + 2]];
+        if (i && screen[p] === key) continue;
+        screen[p] = key;
+        counts[key]++;
+        changed = true;
+      }
+      if (changed) {
+        if (y < top) top = y;
+        end = p;
       }
     }
-    frames.push(keys);
+    // A duplicate has top === height and end === 0, so its slice is empty.
+    frames.push({ top, keys: screen.slice(top * width, end) });
     progress(Math.round((80 * (i + 1)) / count));
   }
 
@@ -135,6 +143,7 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   };
 
   const out = new Bytes();
+  const codes = new Uint32Array(1 << TABLE_BITS);
   out.put(...[...'GIF89a'].map((c) => c.charCodeAt(0)));
   out.word(width);
   out.word(height);
@@ -144,6 +153,7 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
 
   const shown = new Int16Array(width * height).fill(-1);
   const pixels = new Uint8Array(width * height);
+  const delta = new Uint8Array(width * height);
   let pending: { left: number; top: number; w: number; h: number; data: Uint8Array } | null = null;
   let since = 0;
   const flush = (upto: number) => {
@@ -157,16 +167,17 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
     out.word(pending.w);
     out.word(pending.h);
     out.put(0);
-    lzw(pending.data, out);
+    lzw(pending.data, out, codes);
     since = upto;
   };
   for (let i = 0; i < frames.length; i++) {
     if (cancelled()) throw CANCELLED;
-    const keys = frames[i];
+    const frame = frames[i];
     let [left, top, right, bottom] = [width, height, -1, -1];
-    for (let y = 0, p = 0; y < height; y++) {
+    const first = frame.top * width;
+    for (let y = frame.top, p = first; p < first + frame.keys.length; y++) {
       for (let x = 0; x < width; x++, p++) {
-        const k = index(keys[p]);
+        const k = index(frame.keys[p - first]);
         pixels[p] = k;
         if (shown[p] !== k) {
           if (x < left) left = x;
@@ -176,12 +187,17 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
         }
       }
     }
-    frames[i] = new Uint16Array(0);
+    // A 15 s, 480×270 export can hold 55 MiB in sampled frames. Release each as the output grows.
+    const buffer = frame.keys.buffer;
+    if ('transfer' in buffer && typeof buffer.transfer === 'function') buffer.transfer(0);
+    else frame.keys = new Uint16Array(0);
     progress(80 + Math.floor((20 * i) / frames.length));
     if (right < 0) continue;
     const w = right - left + 1;
     const h = bottom - top + 1;
-    const data = new Uint8Array(w * h);
+    // Write the previous changed frame before reusing its storage.
+    flush(i);
+    const data = delta.subarray(0, w * h);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const p = (top + y) * width + left + x;
@@ -189,7 +205,6 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
         else data[y * w + x] = shown[p] = pixels[p];
       }
     }
-    flush(i);
     pending = { left, top, w, h, data };
   }
   flush(frames.length);
@@ -207,42 +222,39 @@ function seek(video: HTMLVideoElement, t: number) {
 
 // median cut over 5 bit a channel colors, weighted by how often each shows up
 function median(counts: Uint32Array, size: number) {
-  type Box = { keys: number[]; weight: number };
   const channel = (key: number, c: number) => (key >> (10 - 5 * c)) & 31;
   const keys = [...counts.keys()].filter((key) => counts[key] > 0);
-  const boxes: Box[] = [{ keys, weight: keys.reduce((sum, key) => sum + counts[key], 0) }];
-  const spread = (box: Box) => {
+  // A box's channel and score don't change until it splits. Compute them just once.
+  const boxFor = (keys: number[]) => {
+    const weight = keys.reduce((sum, key) => sum + counts[key], 0);
     let best = { c: 0, range: -1 };
     for (let c = 0; c < 3; c++) {
       let [lo, hi] = [31, 0];
-      for (const key of box.keys) {
+      for (const key of keys) {
         const v = channel(key, c);
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
       if (hi - lo > best.range) best = { c, range: hi - lo };
     }
-    return best;
+    return { keys, weight, c: best.c, score: keys.length > 1 ? weight * (best.range + 1) : 0 };
   };
+  const boxes = [boxFor(keys)];
   while (boxes.length < size) {
     let pick = -1;
     let score = 0;
     boxes.forEach((box, i) => {
-      const s = box.keys.length > 1 ? box.weight * (spread(box).range + 1) : 0;
-      if (s > score) [score, pick] = [s, i];
+      if (box.score > score) [score, pick] = [box.score, i];
     });
     if (pick < 0) break;
     const box = boxes[pick];
-    const { c } = spread(box);
+    const { c } = box;
     box.keys.sort((a, b) => channel(a, c) - channel(b, c));
     let half = 0;
     let cut = 0;
     while (cut < box.keys.length - 1 && half + counts[box.keys[cut]] <= box.weight / 2) half += counts[box.keys[cut++]];
     cut = Math.max(1, cut);
-    const low = box.keys.slice(0, cut);
-    const high = box.keys.slice(cut);
-    const weigh = (part: number[]) => part.reduce((sum, key) => sum + counts[key], 0);
-    boxes.splice(pick, 1, { keys: low, weight: weigh(low) }, { keys: high, weight: weigh(high) });
+    boxes.splice(pick, 1, boxFor(box.keys.slice(0, cut)), boxFor(box.keys.slice(cut)));
   }
   const palette: number[] = [];
   for (const box of boxes) {
@@ -255,12 +267,20 @@ function median(counts: Uint32Array, size: number) {
 }
 
 // gif's variable width lzw, codes grow to 12 bits and the table starts over when it fills
-const codes = new Int16Array(4096 << 8);
-
-function lzw(pixels: Uint8Array, out: Bytes) {
+function lzw(pixels: Uint8Array, out: Bytes, codes: Uint32Array) {
   const clear = 256;
-  codes.fill(-1);
-  const packed = new Bytes();
+  codes.fill(0);
+  // Write GIF data sub-blocks in place. Only the last one may have fewer than 255 bytes.
+  out.byte(8);
+  let block = out.length;
+  out.byte(255);
+  const write = (value: number) => {
+    if (out.length - block === 256) {
+      block = out.length;
+      out.byte(255);
+    }
+    out.byte(value);
+  };
   let size = 9;
   let next = 258;
   let bits = 0;
@@ -269,7 +289,7 @@ function lzw(pixels: Uint8Array, out: Bytes) {
     held |= code << bits;
     bits += size;
     while (bits >= 8) {
-      packed.byte(held & 255);
+      write(held & 255);
       held >>>= 8;
       bits -= 8;
     }
@@ -279,31 +299,28 @@ function lzw(pixels: Uint8Array, out: Bytes) {
   for (let i = 1; i < pixels.length; i++) {
     const k = pixels[i];
     const key = (prefix << 8) | k;
-    if (codes[key] >= 0) {
-      prefix = codes[key];
+    // Pack the 20-bit key and 12-bit code. No assigned code is zero.
+    let slot = Math.imul(key, 0x9e3779b1) >>> (32 - TABLE_BITS);
+    while (codes[slot] && (codes[slot] >>> 12) !== key) slot = (slot + 1) & (codes.length - 1);
+    if (codes[slot]) {
+      prefix = codes[slot] & 4095;
       continue;
     }
     emit(prefix);
     if (next === 4096) {
       emit(clear);
-      codes.fill(-1);
+      codes.fill(0);
       size = 9;
       next = 258;
     } else {
       if (next >= 1 << size) size++;
-      codes[key] = next++;
+      codes[slot] = (key << 12) | next++;
     }
     prefix = k;
   }
   emit(prefix);
   emit(clear + 1);
-  if (bits > 0) packed.byte(held & 255);
-  out.byte(8);
-  const data = packed.view();
-  for (let i = 0; i < data.length; i += 255) {
-    const block = data.subarray(i, i + 255);
-    out.byte(block.length);
-    out.bytes(block);
-  }
+  if (bits > 0) write(held & 255);
+  out.data[block] = out.length - block - 1;
   out.byte(0);
 }

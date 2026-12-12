@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { gif } from '../web/src/gif.ts';
 
-// A one-pixel clip that alternates black and red, or stays still.
-async function exportGif(start, end, { fit = 0, still = false } = {}) {
+async function encodeGif(start, end, { fit = 0, still = false, width = 1, height = 1, pixels } = {}) {
   let frame = 0;
   const video = {
-    videoWidth: 1,
-    videoHeight: 1,
+    videoWidth: width,
+    videoHeight: height,
     set src(_) { queueMicrotask(() => this.onloadeddata()); },
     set currentTime(_) { queueMicrotask(() => this.onseeked()); },
     removeAttribute() {},
@@ -15,21 +15,26 @@ async function exportGif(start, end, { fit = 0, still = false } = {}) {
   };
   const pen = {
     drawImage() {},
-    getImageData: () => ({ data: [still ? 0 : (frame++ % 2) * 255, 0, 0, 255] })
+    getImageData: () => ({ data: pixels ? pixels(frame++) : [still ? 0 : (frame++ % 2) * 255, 0, 0, 255] })
   };
   globalThis.document = { createElement: (tag) => tag === 'video' ? video : { getContext: () => pen } };
   let progress;
   try {
     const bytes = await gif('clip.mp4', { start, end, middle: null, fit }, (pct) => (progress = pct), () => false);
-    // Each graphic control extension contains a little-endian delay in centiseconds.
-    const data = Buffer.from(bytes);
-    const control = Buffer.from([0x21, 0xf9, 4]);
-    const delays = [];
-    for (let i = data.indexOf(control); i >= 0; i = data.indexOf(control, i + 8)) delays.push(data.readUInt16LE(i + 4));
-    return { delays, progress };
+    return { data: Buffer.from(bytes), progress };
   } finally {
     delete globalThis.document;
   }
+}
+
+// A one-pixel clip that alternates black and red, or stays still.
+async function exportGif(start, end, options) {
+  const { data, progress } = await encodeGif(start, end, options);
+  // Each graphic control extension contains a little-endian delay in centiseconds.
+  const control = Buffer.from([0x21, 0xf9, 4]);
+  const delays = [];
+  for (let i = data.indexOf(control); i >= 0; i = data.indexOf(control, i + 8)) delays.push(data.readUInt16LE(i + 4));
+  return { delays, progress };
 }
 
 test('GIF holds the last sample until the cut ends at both export rates', async () => {
@@ -45,4 +50,31 @@ test('GIF folds a one-tick tail into the preceding frame and keeps very short cu
 
 test('GIF keeps the full duration and finishes progress when duplicate frames coalesce', async () => {
   assert.deepEqual(await exportGif(2, 3.25, { still: true }), { delays: [125], progress: 100 });
+});
+
+test('GIF preserves packed bytes through dictionary resets, sparse updates and repeated frames', async () => {
+  const width = 257;
+  const height = 129;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  let seed = 42;
+  const pixels = (frame) => {
+    if (frame === 0 || frame === 3) {
+      // High entropy drives LZW to 12 bits and forces multiple clears and full sub-blocks.
+      for (let i = 0; i < rgba.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        rgba[i] = seed >>> 24;
+        rgba[i + 1] = (seed >>> 16) & 255;
+        rgba[i + 2] = (seed >>> 8) & 255;
+        rgba[i + 3] = 255;
+      }
+    } else if (frame === 1) {
+      rgba[(73 * width + 6) * 4] ^= 255;
+      rgba[(75 * width + 17) * 4 + 2] ^= 255;
+    }
+    return rgba;
+  };
+  const { data, progress } = await encodeGif(0, 4 / 15, { width, height, pixels });
+  assert.equal(progress, 100);
+  // Frozen output of the original encoder, including palette, delays and transparency.
+  assert.equal(createHash('sha256').update(data).digest('hex'), 'd17aabdd04a9f9f829ec1cea0eef0e09c47ec809e18922baf1c645824d1f5b5c');
 });
