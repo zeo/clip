@@ -2,6 +2,15 @@
 
 dates are release-tag dates.
 
+## [0.1.6] - 2026-12-12
+
+### fixes
+- a missing microphone no longer stops a recording with “Element not found” (0x80070490). clip keeps the video and the tracks it can hear, and retries the mic automatically
+- if an audio output disappears, the other tracks keep recording. the tray and recording button tooltips warn when sound may be missing and clear the warning when it returns
+- a GIF keeps the end of the cut even when it falls between frames, and progress reaches 100% on still scenes too
+- a mark where two cuts meet is kept only once. renaming a replaced clip no longer leaves the original behind
+- a long recording that can't be finished or recovered stays on disk for another recovery attempt
+
 ## [0.1.5] - 2026-11-22
 
 ### changes
