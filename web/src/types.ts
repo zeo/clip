@@ -237,7 +237,6 @@ const orders: Partial<Record<Query['sort'], (a: Clip, b: Clip) => number>> = {
   oldest: (a, b) => a.modified - b.modified,
   longest: (a, b) => b.seconds - a.seconds,
   largest: (a, b) => b.bytes - a.bytes,
-  name: (a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }),
   game: (a, b) => a.app.localeCompare(b.app) || b.modified - a.modified
 };
 
@@ -251,6 +250,13 @@ export function choose(clips: Clip[], query: Query): Clip[] {
       (query.show !== 'starred' || clip.starred) &&
       (!words || `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words))
   );
+  if (query.sort === 'name' && kept.length > 1) {
+    // Match the displayed name, including numeric runs in labels like "Round 10".
+    const compare = new Intl.Collator(undefined, { numeric: true }).compare;
+    const named = kept.map((clip) => ({ clip, name: title(clip) }));
+    named.sort((a, b) => compare(a.name, b.name));
+    return named.map(({ clip }) => clip);
+  }
   const order = orders[query.sort];
   return order ? kept.sort(order) : kept;
 }
