@@ -927,10 +927,17 @@ fn read_mastering(mdcv: &[u8], clli: &[u8]) -> Option<Mastering> {
 
 /// The body of the box at `path`, stepping over the fields an stsd or sample entry has first.
 fn child<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
-    let (kind, body) = boxes(data)?.into_iter().find(|(kind, _)| kind == path[0])?;
+    // Keep the first match, but still reject an invalid sibling anywhere in the box.
+    let mut found = None;
+    visit_boxes(data, |kind, body| {
+        if &kind == path[0] && found.is_none() {
+            found = Some(body);
+        }
+    })?;
+    let body = found?;
     match path.len() {
         1 => Some(body),
-        _ => child(body.get(header(&kind)..)?, &path[1..]),
+        _ => child(body.get(header(path[0])..)?, &path[1..]),
     }
 }
 
@@ -997,8 +1004,13 @@ fn header(kind: &[u8; 4]) -> usize {
     }
 }
 
-fn boxes(mut data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+fn boxes(data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut found = Vec::new();
+    visit_boxes(data, |kind, body| found.push((kind, body)))?;
+    Some(found)
+}
+
+fn visit_boxes<'a>(mut data: &'a [u8], mut visit: impl FnMut([u8; 4], &'a [u8])) -> Option<()> {
     while !data.is_empty() {
         let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
         let kind: [u8; 4] = data.get(4..8)?.try_into().ok()?;
@@ -1007,10 +1019,10 @@ fn boxes(mut data: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
             1 => (16, u64::from_be_bytes(data.get(8..16)?.try_into().ok()?) as usize),
             n => (8, n),
         };
-        found.push((kind, data.get(start..size)?));
+        visit(kind, data.get(start..size)?);
         data = &data[size..];
     }
-    Some(found)
+    Some(())
 }
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -1107,6 +1119,20 @@ mod tests {
         recover(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), labelled);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn child_keeps_the_first_match_and_checks_the_rest() {
+        let first = boxed(b"hdlr", b"first");
+        let last = boxed(b"hdlr", b"last");
+        let both = [first, last].concat();
+        let path = &[b"mdia", b"hdlr"];
+        assert_eq!(child(&boxed(b"mdia", &both), path), Some(&b"first"[..]));
+        let short = &both[..both.len() - 1];
+        assert_eq!(child(&boxed(b"mdia", short), path), None);
+        let mut trailing = boxed(b"mdia", &both);
+        trailing.push(0);
+        assert_eq!(child(&trailing, path), None);
     }
 
     #[test]
