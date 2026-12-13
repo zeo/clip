@@ -39,7 +39,9 @@
   let page = $state('hotkeys');
   let status = $state<Status>({ recording: false, app: '', exe: '', message: 'starting', paused: false, hotkeys: [], mic_muted: false, taping: 0, on_cpu: false, summary: '' });
   let settings = $state<Settings | null>(null);
-  let found = $state<Clip[]>([]);
+  // Refresh replaces the full snapshot. Pending stars and removals live in
+  // separate reactive collections, so individual clip fields need no proxies.
+  let found = $state.raw<readonly Clip[]>([]);
   // an empty library only says so once the clips have been read
   let loaded = $state(false);
   let refreshes = 0;
