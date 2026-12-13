@@ -252,17 +252,21 @@ pub struct Ring {
     packets: VecDeque<Held>,
     keys: VecDeque<i64>,
     span: i64,
+    /// Highest timestamp ever followed by an earlier packet in this ring.
+    ordered_after: i64,
 }
 
 impl Ring {
     pub fn new(span: i64) -> Self {
-        Self { packets: VecDeque::new(), keys: VecDeque::new(), span }
+        Self { packets: VecDeque::new(), keys: VecDeque::new(), span, ordered_after: i64::MIN }
     }
 
     pub fn push(&mut self, packet: impl Into<Held>) {
         let held = packet.into();
-        if self.packets.is_empty() && !held.key {
-            return;
+        match self.packets.back() {
+            None if !held.key => return,
+            Some(last) if last.pts > held.pts => self.ordered_after = self.ordered_after.max(last.pts),
+            _ => {}
         }
         if held.key {
             self.keys.push_back(held.pts);
@@ -289,6 +293,28 @@ impl Ring {
     pub fn end(&self) -> Option<i64> {
         self.packets.back().map(|p| p.pts + p.duration)
     }
+}
+
+/// Packets for the next recording batch, with `after < pts <= upto`.
+/// Once `after` covers every backwards step, packets above it form a sorted
+/// suffix. Snapping back to a keyframe would only add already written packets.
+/// Leave the lock before loading any packets, including those held on disk.
+pub fn fresh(ring: &Mutex<Ring>, after: i64, upto: i64) -> Vec<Held> {
+    let ring = ring.lock().expect("ring poisoned");
+    if after < ring.ordered_after {
+        // Preserve the keyframe selection and decode order for reordered packets.
+        let held = ring.since(after);
+        drop(ring);
+        return held.into_iter().filter(|p| p.pts > after && p.pts <= upto).collect();
+    }
+    let packets = &ring.packets;
+    if upto <= after || packets.back().is_none_or(|p| p.pts <= after) {
+        return Vec::new();
+    }
+    let past = |pts| packets.iter().rposition(|p| p.pts <= pts).map_or(0, |i| i + 1);
+    let start = past(after);
+    let end = past(upto);
+    packets.range(start..end).cloned().collect()
 }
 
 #[cfg(test)]
@@ -373,6 +399,34 @@ mod tests {
         drop((rings, keeps));
         std::fs::remove_file(&stuck).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn recording_ranges_match_filtered_snapshots_across_eviction_and_reordering() {
+        let ring = Mutex::new(Ring::new(12 * FRAME));
+        let ids = |held: &[Held]| load(held).unwrap().iter().map(|p| p.data[0]).collect::<Vec<_>>();
+        for i in 0..96 {
+            let time = match i {
+                9 | 49 => i - 1,
+                15 | 41 => i - 7,
+                51 => i + 8,
+                _ => i,
+            };
+            let pts = time * FRAME;
+            let packet = Packet { pts, duration: FRAME, key: i % 5 == 1, data: vec![i as u8] };
+            ring.lock().unwrap().push(packet);
+            for (after, upto) in [
+                (i64::MIN, i64::MAX),
+                (pts, i64::MAX),
+                (pts - FRAME, pts),
+                (pts - 8 * FRAME, pts - FRAME),
+                (pts, pts - FRAME),
+            ] {
+                let snapshot = ring.lock().unwrap().since(after);
+                let old: Vec<_> = snapshot.into_iter().filter(|p| p.pts > after && p.pts <= upto).collect();
+                assert_eq!(ids(&fresh(&ring, after, upto)), ids(&old));
+            }
+        }
     }
 
     #[test]

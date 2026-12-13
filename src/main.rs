@@ -454,9 +454,7 @@ impl Tape {
     /// Writes what the rings gained since the last pull.
     pub fn pull(&mut self) -> std::result::Result<(), String> {
         let fresh = |ring: &Mutex<Ring>, after: i64, upto: i64| {
-            let held: Vec<_> = ring.lock().expect("ring poisoned").since(after);
-            ring::load(&held.into_iter().filter(|p| p.pts > after && p.pts <= upto).collect::<Vec<_>>())
-                .map_err(|e| format!("can't read the buffer back: {e}"))
+            ring::load(&ring::fresh(ring, after, upto)).map_err(|e| format!("can't read the buffer back: {e}"))
         };
         let packets = fresh(&self.ring, self.video, i64::MAX)?;
         let Some(newest) = packets.last().map(|p| p.pts) else { return Ok(()) };
