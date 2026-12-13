@@ -475,7 +475,7 @@ fn label(path: &Path, names: &[&str], mastering: Option<Mastering>) -> std::io::
     file.seek(SeekFrom::Start(at))?;
     file.read_exact(&mut old)?;
     let (_, body) = boxes(&old).and_then(|b| b.into_iter().next()).ok_or_else(invalid)?;
-    let new = boxed(b"moov", &label_moov(body, names, mastering).ok_or_else(invalid)?);
+    let new = labelled_moov(body, names, mastering).ok_or_else(invalid)?;
     if at + size == len {
         file.seek(SeekFrom::Start(at))?;
         file.write_all(&new)?;
@@ -948,39 +948,53 @@ fn child<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
     }
 }
 
-/// The first trak is the video, the rest are the audio lanes in order.
-fn label_moov(body: &[u8], names: &[&str], mastering: Option<Mastering>) -> Option<Vec<u8>> {
+/// The complete labelled moov, including its header. The first trak is the
+/// video, the rest are the audio lanes in order.
+fn labelled_moov(body: &[u8], names: &[&str], mastering: Option<Mastering>) -> Option<Vec<u8>> {
+    let entries = boxes(body)?;
+    let tracks = entries.iter().filter(|(kind, _)| kind == b"trak").count();
+    let labels: usize = names.iter().take(tracks.saturating_sub(1)).map(|name| name.len() + 1).sum();
+    // Allow room for the moov header and a pair of HDR boxes (32 + 12 bytes).
+    let mut out = Vec::with_capacity(8 + body.len() + labels + if mastering.is_some() { 44 } else { 0 });
     let mut track = 0;
-    let mut out = Vec::new();
-    for (kind, body) in boxes(body)? {
-        let body = match (&kind, track) {
-            (b"trak", 0) => match mastering {
-                Some(m) => [b"hvc1", b"hev1"].into_iter().try_fold(body.to_vec(), |trak, entry| {
-                    let path = [b"mdia", b"minf", b"stbl", b"stsd", entry];
-                    edit(&trak, &path, &mut |e| [e, &mdcv(m), &clli(m)].concat())
-                })?,
-                None => body.to_vec(),
-            },
-            (b"trak", n) => match names.get(n - 1) {
-                Some(name) => named(body, name)?,
-                None => body.to_vec(),
-            },
-            _ => body.to_vec(),
-        };
-        track += usize::from(&kind == b"trak");
-        out.extend(boxed(&kind, &body));
-    }
+    write_box(&mut out, b"moov", |out| {
+        for (kind, body) in entries {
+            write_box(out, &kind, |out| {
+                match (&kind, track, mastering) {
+                    (b"trak", 0, Some(m)) => hdr_track(out, body, m)?,
+                    (b"trak", n, _) if n > 0 && n <= names.len() => named(out, body, names[n - 1])?,
+                    _ => out.extend_from_slice(body),
+                }
+                Some(())
+            })?;
+            track += usize::from(&kind == b"trak");
+        }
+        Some(())
+    })?;
     Some(out)
 }
 
+fn hdr_track(out: &mut Vec<u8>, trak: &[u8], m: Mastering) -> Option<()> {
+    let path = [b"mdia", b"minf", b"stbl", b"stsd"];
+    edit_children(out, trak, &path, &mut |out, kind, body| {
+        out.extend_from_slice(body);
+        if matches!(&kind, b"hvc1" | b"hev1") {
+            out.extend(mdcv(m));
+            out.extend(clli(m));
+        }
+    })
+}
+
 /// The handler name is what ffmpeg and the players built on it list as the track's name.
-fn named(trak: &[u8], name: &str) -> Option<Vec<u8>> {
-    edit(trak, &[b"mdia", b"hdlr"], &mut |hdlr| {
+fn named(out: &mut Vec<u8>, trak: &[u8], name: &str) -> Option<()> {
+    edit_into(out, trak, &[b"mdia", b"hdlr"], &mut |out, hdlr| {
         // version and flags, pre_defined, handler type and three reserved words come before the name
         if hdlr.len() < 24 {
-            hdlr.to_vec()
+            out.extend_from_slice(hdlr);
         } else {
-            [&hdlr[..24], name.as_bytes(), &[0]].concat()
+            out.extend_from_slice(&hdlr[..24]);
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
         }
     })
 }
@@ -1005,14 +1019,35 @@ fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], put: impl FnOnce(&mut Vec<u8>) -
 }
 
 fn edit_into(out: &mut Vec<u8>, data: &[u8], path: &[&[u8; 4]], f: &mut impl FnMut(&mut Vec<u8>, &[u8])) -> Option<()> {
+    let (parent, leaf) = match path {
+        [parent @ .., leaf] => (parent, Some(*leaf)),
+        [] => (path, None),
+    };
+    edit_children(out, data, parent, &mut |out, kind, body| {
+        if leaf == Some(&kind) {
+            f(out, body);
+        } else {
+            out.extend_from_slice(body);
+        }
+    })
+}
+
+// Visit the children of each matching container, so hvc1 and hev1 can
+// both be labelled without rebuilding the video track twice.
+fn edit_children(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    path: &[&[u8; 4]],
+    f: &mut impl FnMut(&mut Vec<u8>, [u8; 4], &[u8]),
+) -> Option<()> {
     for (kind, body) in boxes(data)? {
         write_box(out, &kind, |out| {
             match path {
-                [only] if **only == kind => f(out, body),
+                [] => f(out, kind, body),
                 [first, rest @ ..] if **first == kind => {
                     let skip = header(&kind);
                     out.extend_from_slice(body.get(..skip)?);
-                    edit_into(out, &body[skip..], rest, f)?;
+                    edit_children(out, &body[skip..], rest, f)?;
                 }
                 _ => out.extend_from_slice(body),
             }
@@ -1137,7 +1172,7 @@ mod tests {
         let media = boxed(b"mdat", &[1, 2, 3]);
         std::fs::write(&path, [old.clone(), media.clone()].concat()).unwrap();
         label(&path, &["game"], None).unwrap();
-        let new = boxed(b"moov", &label_moov(&tracks, &["game"], None).unwrap());
+        let new = labelled_moov(&tracks, &["game"], None).unwrap();
         let labelled = std::fs::read(&path).unwrap();
         assert_eq!(&labelled[4..8], b"free");
         std::fs::write(&path, [old, media, new.clone()].concat()).unwrap();
@@ -1180,6 +1215,21 @@ mod tests {
     }
 
     #[test]
+    fn labels_cover_both_hevc_entries_but_not_avc() {
+        let entries = [b"hvc1", b"avc1", b"hev1"].map(|kind| boxed(kind, &[0; 78]));
+        let stsd = boxed(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 3][..], &entries.concat()].concat());
+        let video = boxed(b"mdia", &boxed(b"minf", &boxed(b"stbl", &stsd)));
+        let file = labelled_moov(&boxed(b"trak", &video), &[], Some(PANEL)).unwrap();
+        let stsd = child(&file, &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"]).unwrap();
+        let entries = boxes(&stsd[8..]).unwrap();
+        assert_eq!(entries.len(), 3);
+        let hdr = [mdcv(PANEL), clli(PANEL)].concat();
+        assert_eq!(&entries[0].1[78..], hdr);
+        assert_eq!(entries[1].1, [0; 78]);
+        assert_eq!(&entries[2].1[78..], hdr);
+    }
+
+    #[test]
     fn labels_land_in_the_right_boxes() {
         let hdlr = |kind: &[u8; 4]| boxed(b"hdlr", &[&[0; 8][..], kind, &[0; 12], b"Handler\0"].concat());
         let entry = boxed(b"hvc1", &[&[0; 78][..], &boxed(b"hvcC", &[1, 2, 3])].concat());
@@ -1188,8 +1238,8 @@ mod tests {
         let sound = boxed(b"mdia", &hdlr(b"soun"));
         let moov = [boxed(b"mvhd", &[0; 4]), boxed(b"trak", &video), boxed(b"trak", &sound)].concat();
 
-        let out = label_moov(&moov, &["game"], Some(PANEL)).unwrap();
-        let traks: Vec<_> = boxes(&out).unwrap().into_iter().filter(|(kind, _)| kind == b"trak").collect();
+        let out = labelled_moov(&moov, &["game"], Some(PANEL)).unwrap();
+        let traks: Vec<_> = boxes(&out[8..]).unwrap().into_iter().filter(|(kind, _)| kind == b"trak").collect();
         let entry =
             |last: &'static [u8; 4]| child(traks[0].1, &[b"mdia", b"minf", b"stbl", b"stsd", b"hvc1", last]).unwrap();
         assert_eq!(entry(b"hvcC"), [1, 2, 3]);
@@ -1216,7 +1266,7 @@ mod tests {
         let mvhd = boxed(b"mvhd", &[&[0; 12][..], &be(1000), &be(5500)].concat());
         let moov = [mvhd, boxed(b"trak", &video), sound(), sound()].concat();
 
-        let labelled = boxed(b"moov", &label_moov(&moov, &["game", "voice"], Some(PANEL)).unwrap());
+        let labelled = labelled_moov(&moov, &["game", "voice"], Some(PANEL)).unwrap();
         let probe = read_moov(&labelled).unwrap();
         assert_eq!(probe.seconds, 5.5);
         assert_eq!(probe.fps, 60.0);
