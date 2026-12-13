@@ -23,9 +23,14 @@ pub fn write_mp4(
     names: &[&str],
     mastering: Option<Mastering>,
 ) -> Result<()> {
-    let held = |packets: &[Arc<Packet>]| packets.iter().cloned().map(Held::from).collect::<Vec<_>>();
-    let audio: Vec<_> = audio.iter().map(|lane| held(lane)).collect();
-    write_held(path, &held(packets), format, &audio, names, mastering)
+    let first = packets.first().filter(|p| p.key).ok_or_else(no_keyframe)?;
+    let end = packets.iter().map(|p| p.pts + p.duration).max().unwrap_or(first.pts);
+    let lanes = clip_lanes(audio, first.pts, end, |p| p.pts);
+    let writer = Writer::open(path, first, format, lanes.len(), false)?;
+    // The encoder's packets are already resident: borrow them directly, including
+    // each stretch of sound, rather than making a second index of the whole clip.
+    stretches(packets, lanes, |p| p.pts, Ok, |video, sound| writer.write_media(video.iter().map(Ok), sound))?;
+    writer.finish(names, mastering)
 }
 
 /// [`write_mp4`] for packets a ring may hold on disk, read back a stretch at a time so a buffer of
@@ -39,35 +44,56 @@ pub fn write_held(
     mastering: Option<Mastering>,
 ) -> Result<()> {
     let io = |e: std::io::Error| windows::core::Error::new(E_READ, e.to_string());
-    let read = |held: &[Held]| load(held).map_err(io);
-    let first = packets
-        .first()
-        .filter(|p| p.key)
-        .ok_or(windows::core::Error::new(MF_E_INVALIDREQUEST, "a clip has to start on a keyframe"))?;
+    let first = packets.first().filter(|p| p.key).ok_or_else(no_keyframe)?;
     let end = packets.iter().map(|p| p.pts + p.duration).max().unwrap_or(first.pts);
-    let mut lanes: Vec<&[Held]> = audio
-        .iter()
-        .map(|lane| &lane[lane.partition_point(|p| p.pts < first.pts)..lane.partition_point(|p| p.pts < end)])
-        .collect();
+    let lanes = clip_lanes(audio, first.pts, end, |p| p.pts);
     let writer = Writer::open(path, &*first.load().map_err(io)?, format, lanes.len(), false)?;
+    stretches(
+        packets,
+        lanes,
+        |p| p.pts,
+        |lane| load(lane).map_err(io),
+        |video, sound| writer.write_media(video.iter().map(|p| p.load().map_err(io)), sound),
+    )?;
+    writer.finish(names, mastering)
+}
+
+fn no_keyframe() -> Error {
+    Error::new(MF_E_INVALIDREQUEST, "a clip has to start on a keyframe")
+}
+
+fn clip_lanes<T>(audio: &[Vec<T>], start: i64, end: i64, pts: impl Fn(&T) -> i64) -> Vec<&[T]> {
+    audio
+        .iter()
+        .map(|lane| &lane[lane.partition_point(|p| pts(p) < start)..lane.partition_point(|p| pts(p) < end)])
+        .collect()
+}
+
+fn stretches<'a, T, A>(
+    packets: &'a [T],
+    mut lanes: Vec<&'a [T]>,
+    pts: impl Fn(&T) -> i64,
+    read: impl Fn(&'a [T]) -> Result<A>,
+    mut write: impl FnMut(&'a [T], &[A]) -> Result<()>,
+) -> Result<()> {
     let mut stretches = packets.chunks(STRETCH).peekable();
     while let Some(stretch) = stretches.next() {
-        // sound only up to the stretch's newest frame, the rest goes with the next one
+        // Sound only up to the stretch's newest frame, the rest goes with the next one.
         let upto = match stretches.peek() {
-            Some(_) => stretch.iter().map(|p| p.pts).max().unwrap_or(i64::MAX),
+            Some(_) => stretch.iter().map(&pts).max().unwrap_or(i64::MAX),
             None => i64::MAX,
         };
         let sound = lanes
             .iter_mut()
             .map(|lane| {
-                let (now, rest) = lane.split_at(lane.partition_point(|p| p.pts <= upto));
+                let (now, rest) = lane.split_at(lane.partition_point(|p| pts(p) <= upto));
                 *lane = rest;
                 read(now)
             })
             .collect::<Result<Vec<_>>>()?;
-        writer.write_media(stretch.iter().map(|p| p.load().map_err(io)), &sound)?;
+        write(stretch, &sound)?;
     }
-    writer.finish(names, mastering)
+    Ok(())
 }
 
 /// Video frames per batch of sound, about 10 s at 60 fps. Video itself loads one frame at a time.
@@ -134,13 +160,13 @@ impl Writer {
     fn write_media<P: AsRef<Packet>>(
         &self,
         packets: impl Iterator<Item = Result<P>>,
-        audio: &[Vec<Arc<Packet>>],
+        audio: &[impl AsRef<[Arc<Packet>]>],
     ) -> Result<()> {
         let base = self.base;
         let Some(Sink::Media { sink, video, lanes }) = &self.sink else { unreachable!("media sink") };
         let mut sound: Vec<(u32, &Packet)> = Vec::new();
         for (&lane, packets) in lanes.iter().zip(audio) {
-            sound.extend(packets.iter().filter(|p| p.pts >= base).map(|p| (lane, &**p)));
+            sound.extend(packets.as_ref().iter().filter(|p| p.pts >= base).map(|p| (lane, &**p)));
         }
         interleave(*video, packets, sound, |stream, p| unsafe { write_sample(sink, stream, p, base) })
     }
@@ -1207,6 +1233,51 @@ mod tests {
         max: 1000.0,
         average: 400.0,
     };
+
+    #[test]
+    fn stretches_borrow_resident_packets_and_keep_the_newest_frame_boundary() {
+        let packet = |pts| Arc::new(Packet { pts, duration: 1, key: true, data: vec![7] });
+        let pts = |p: &Arc<Packet>| p.pts;
+        let mut frames: Vec<_> = (0..STRETCH + 1).map(|_| packet(5)).collect();
+        frames[STRETCH - 2] = packet(80);
+        frames[STRETCH] = packet(100);
+        let audio = vec![[1, 5, 80, 80, 81, 100, 101].map(packet).to_vec()];
+        let lanes = clip_lanes(&audio, 5, 101, pts);
+        let mut calls = 0;
+        stretches(&frames, lanes, pts, Ok, |video, sound| {
+            let (expected, heard) = match calls {
+                0 => (&frames[..STRETCH], &audio[0][1..4]),
+                1 => (&frames[STRETCH..], &audio[0][4..6]),
+                _ => panic!("unexpected batch"),
+            };
+            assert!(std::ptr::eq(video, expected));
+            assert!(std::ptr::eq(sound[0], heard));
+            assert!(video.iter().chain(heard).all(|p| Arc::strong_count(p) == 1));
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn stretches_stop_before_writing_a_batch_with_a_failed_audio_read() {
+        let frames = vec![1; STRETCH + 1];
+        let lanes: Vec<&[i64]> = vec![&[1, 3], &[1, 4]];
+        let mut batches = 0;
+        let result = stretches(
+            &frames,
+            lanes,
+            |&p| p,
+            |sound| if sound == [4] { Err(Error::from_hresult(E_READ)) } else { Ok(sound) },
+            |_, _| {
+                batches += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().code(), E_READ);
+        assert_eq!(batches, 1);
+    }
 
     #[test]
     fn interleaving_releases_each_frame_before_loading_the_next() {
