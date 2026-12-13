@@ -304,20 +304,15 @@ pub fn trim(
     }
     let chosen: Vec<_> = tracks.iter().map(|&i| &all[i]).collect();
     let mixed;
-    let lanes = if mix && chosen.len() > 1 {
+    let (audio, names): (Result<Vec<_>>, Vec<&str>) = if mix && chosen.len() > 1 {
         let parts: Vec<_> = chosen.iter().map(|(_, pcm)| pcm.as_slice()).collect();
-        let name = chosen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" + ");
-        mixed = (name, sum(&parts));
-        vec![&mixed]
+        mixed = chosen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" + ");
+        (aac(&parts, aac_rate).map(|packets| vec![packets]), vec![&mixed])
     } else {
-        chosen
+        let audio = chosen.iter().map(|(_, pcm)| aac(&[pcm], aac_rate)).collect();
+        (audio, chosen.iter().map(|(name, _)| name.as_str()).collect())
     };
-    let audio = lanes
-        .iter()
-        .map(|(_, pcm)| aac(pcm, aac_rate))
-        .collect::<Result<Vec<_>>>()
-        .map_err(|e| format!("can't encode the audio: {}", e.message()))?;
-    let names: Vec<&str> = lanes.iter().map(|(name, _)| name.as_str()).collect();
+    let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
     let mastering = probe.mastering.filter(|_| format.codec == Codec::Hdr10);
     let write = |video: &[Arc<Packet>], format| {
         crate::save::write_mp4(out, video, format, &audio, &names, mastering)
@@ -397,7 +392,7 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
     }
     let audio = lanes
         .iter()
-        .map(|(_, pcm)| aac(pcm, AAC_BYTES_PER_SECOND))
+        .map(|(_, pcm)| aac(&[pcm], AAC_BYTES_PER_SECOND))
         .collect::<Result<Vec<_>>>()
         .map_err(|e| format!("can't encode the audio: {}", e.message()))?;
     let names: Vec<&str> = lanes.iter().map(|(name, _)| name.as_str()).collect();
@@ -466,25 +461,47 @@ pub fn picture(media: &IMFMediaType) -> Result<(u32, u32)> {
     }
 }
 
-fn sum(parts: &[&[u8]]) -> Vec<u8> {
-    let length = parts.iter().map(|part| part.len()).max().unwrap_or(0);
-    let mut total = vec![0i32; length / 2];
-    for part in parts {
-        for (total, sample) in total.iter_mut().zip(part.as_chunks::<2>().0) {
-            *total += i16::from_le_bytes(*sample) as i32;
+/// Feed one tenth of a second at a time to the encoder. A single track can be
+/// borrowed directly. For a mix, clamp only after adding every track.
+fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+    let chunk = RATE as usize / 10 * BLOCK;
+    let length = match parts {
+        [pcm] => pcm.len(),
+        _ => parts.iter().map(|part| part.len() / 2 * 2).max().unwrap_or(0),
+    };
+    let mut totals = Vec::new();
+    let mut mixed = Vec::new();
+    for at in (0..length).step_by(chunk) {
+        let end = (at + chunk).min(length);
+        let pts = (at / BLOCK) as i64 * SECOND / RATE as i64;
+        if let [pcm] = parts {
+            put(pts, &pcm[at..end])?;
+            continue;
         }
+        totals.clear();
+        totals.resize((end - at) / 2, 0i32);
+        for part in parts {
+            let tail = part.get(at..).unwrap_or_default();
+            for (total, sample) in totals.iter_mut().zip(tail.as_chunks::<2>().0) {
+                *total += i16::from_le_bytes(*sample) as i32;
+            }
+        }
+        mixed.resize(totals.len() * 2, 0);
+        for (sample, &value) in mixed.as_chunks_mut::<2>().0.iter_mut().zip(&totals) {
+            *sample = (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes();
+        }
+        put(pts, &mixed)?;
     }
-    total.iter().flat_map(|&t| (t.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()).collect()
+    Ok(())
 }
 
-fn aac(pcm: &[u8], bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
+fn aac(parts: &[&[u8]], bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
     let mut encoder = Aac::at(bytes_per_second)?;
-    let chunk = RATE as usize / 10 * BLOCK;
     let mut packets = Vec::new();
-    for (n, part) in pcm.chunks(chunk).enumerate() {
-        let pts = (n * chunk / BLOCK) as i64 * SECOND / RATE as i64;
+    audio_chunks(parts, |pts, part| {
         packets.extend(encoder.encode(pts, part)?);
-    }
+        Ok(())
+    })?;
     packets.extend(encoder.finish()?);
     Ok(packets.into_iter().map(Arc::new).collect())
 }
@@ -736,7 +753,51 @@ mod tests {
     #[test]
     fn a_mix_adds_the_tracks_and_clamps() {
         let pcm = |samples: &[i16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
-        assert_eq!(sum(&[&pcm(&[100, 30000, -30000]), &pcm(&[-50, 30000])]), pcm(&[50, i16::MAX, -30000]));
+        let mut mixed = Vec::new();
+        audio_chunks(&[&pcm(&[100, 30000, -30000]), &pcm(&[-50, 30000])], |_, part| {
+            mixed.extend_from_slice(part);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mixed, pcm(&[50, i16::MAX, -30000]));
+    }
+
+    #[test]
+    fn mixed_chunks_clamp_after_all_tracks_and_keep_the_final_timestamp() {
+        let chunk = RATE as usize / 10 * BLOCK;
+        let mut a = vec![0; chunk + BLOCK];
+        let mut b = a.clone();
+        let mut c = a.clone();
+        for (samples, value) in [(&mut a, 30000i16), (&mut b, 30000), (&mut c, -28000)] {
+            samples[chunk - 2..chunk].copy_from_slice(&value.to_le_bytes());
+        }
+        a[chunk..chunk + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+        b[chunk..chunk + 2].copy_from_slice(&(-1i16).to_le_bytes());
+        let mut calls = Vec::new();
+        audio_chunks(&[&a, &b, &c], |pts, data| {
+            calls.push((pts, data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].0, calls[0].1.len()), (0, chunk));
+        assert_eq!(&calls[0].1[chunk - 2..], &32000i16.to_le_bytes());
+        assert_eq!(calls[1].0, SECOND / 10);
+        assert_eq!(calls[1].1, [0, 128, 0, 0]);
+    }
+
+    #[test]
+    fn audio_chunks_borrow_unmixed_pcm_and_stop_on_encoder_error() {
+        let pcm = vec![1; RATE as usize * BLOCK];
+        let mut count = 0;
+        let result = audio_chunks(&[&pcm], |pts, data| {
+            count += 1;
+            assert_eq!(pts, 0);
+            assert_eq!(data.as_ptr(), pcm.as_ptr());
+            Err(E_FAIL.into())
+        });
+        assert_eq!(result.unwrap_err().code(), E_FAIL);
+        assert_eq!(count, 1);
     }
 
     #[test]
