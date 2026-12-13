@@ -1054,7 +1054,12 @@ fn read_frame_sizes(data: &[u8]) -> Option<Vec<Vec<u32>>> {
         let stsz = child(trak, &[b"mdia", b"minf", b"stbl", b"stsz"])?;
         let (size, count) = (u32_at(stsz, 4)?, u32_at(stsz, 8)? as usize);
         tracks.push(match size {
-            0 => (0..count).map(|i| u32_at(stsz, 12 + 4 * i)).collect::<Option<_>>()?,
+            0 => {
+                // Check the whole variable-size table before allocating, so we
+                // can collect exactly once even for long recordings.
+                let entries = stsz.get(12..)?.as_chunks::<4>().0.get(..count)?;
+                entries.iter().copied().map(u32::from_be_bytes).collect()
+            }
             size => vec![size; count],
         });
     }
@@ -1553,6 +1558,24 @@ mod tests {
         assert!(skim(&bad).is_none());
         let crowded = boxed(b"moov", &boxed(b"free", &[0; 8192]).repeat(20));
         assert!(skim(&crowded).is_none());
+    }
+
+    #[test]
+    fn audio_frame_sizes_keep_track_order_and_require_every_declared_entry() {
+        let track = |kind: &[u8; 4], words: &[u32]| {
+            let handler = boxed(b"hdlr", &[&[0; 8][..], kind, &[0; 12], b"game\0"].concat());
+            let body: Vec<_> = words.iter().flat_map(|x| x.to_be_bytes()).collect();
+            let table = boxed(b"minf", &boxed(b"stbl", &boxed(b"stsz", &body)));
+            boxed(b"trak", &boxed(b"mdia", &[handler, table].concat()))
+        };
+        let video = track(b"vide", &[0, 0, 1, 6000]);
+        let variable = track(b"soun", &[0, 0, 3, 250, 257, 521, 900]);
+        let fixed = track(b"soun", &[0, 300, 2]);
+        let empty = track(b"soun", &[0, 0, 0]);
+        let movie = boxed(b"moov", &[variable, video, fixed, empty].concat());
+        assert_eq!(read_frame_sizes(&movie).unwrap(), [vec![250, 257, 521], vec![300, 300], vec![]]);
+        let short = boxed(b"moov", &track(b"soun", &[0, 0, 2, 250]));
+        assert!(read_frame_sizes(&short).is_none());
     }
 
     #[test]
