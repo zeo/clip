@@ -913,9 +913,9 @@ fn record(
         dress(&recording);
         Ok(Rc::new(recording))
     };
-    let focused = || {
+    let focused = |recorded, refused| {
         let settings = settings.lock().expect("settings poisoned");
-        focus::focused(&settings.record, &settings.ignore)
+        focus::focused(&settings.record, &settings.ignore, recorded, refused)
     };
     // Both drive and audio availability can change without restarting a recording.
     let warnings = |recording: &Recording| {
@@ -1146,7 +1146,7 @@ fn record(
             previous = None;
             drop(std::mem::replace(&mut current, Err(if paused.get() { PAUSED } else { WAITING }.into())));
             refused = None;
-            if let Some(window) = focused().filter(|_| !paused.get()) {
+            if let Some(window) = focused(None, None).filter(|_| !paused.get()) {
                 current = begin(window);
                 refused = current.is_err().then_some(window);
             }
@@ -1265,7 +1265,7 @@ fn record(
                 if let Some(due) = auto.take_if(|due| due.due <= Instant::now()) {
                     save(&due.recording, &due.marks, due.seconds(), &due.tail());
                 }
-                let candidate = focused().filter(|&w| Some(w) != refused);
+                let candidate = focused(recorded, refused);
                 follow.tick(candidate, recorded, back, Instant::now())
             }
             WM_HOTKEY if pressed(&msg).is_some_and(|(action, _)| action == Action::Shot) => {
@@ -1369,7 +1369,7 @@ fn record(
             WM_HOTKEY => {
                 let seconds = pressed(&msg).map(|(_, seconds)| seconds).filter(|&seconds| seconds > 0);
                 // pressed straight after coming back to an app, the clip is of that app
-                if let Some(back) = back.filter(|&back| focused() == Some(back)) {
+                if let Some(back) = back.filter(|&back| focused(None, None) == Some(back)) {
                     if switch(back, &mut current, &mut previous, &begin, &dress).is_ok() {
                         report(&current);
                     }

@@ -43,8 +43,13 @@ const SHELL: [&str; 10] = [
 /// The focused window when it is worth recording: an app's window covering its whole monitor,
 /// fullscreen or borderless, or one of `also`, lowercase exe names recorded in a window too. Apps in
 /// `ignore` never are.
-pub fn focused(also: &[String], ignore: &[String]) -> Option<HWND> {
+pub fn focused(also: &[String], ignore: &[String], recorded: Option<HWND>, refused: Option<HWND>) -> Option<HWND> {
     let window = unsafe { GetForegroundWindow() };
+    // These handles can't trigger a switch on this tick, even if Windows reused one.
+    // Read the foreground again on the next tick; never cache another window's eligibility.
+    if Some(window) == recorded || Some(window) == refused {
+        return None;
+    }
     if unsafe { IsIconic(window) }.as_bool() {
         return None;
     }
@@ -75,6 +80,10 @@ pub fn windowed() -> Vec<String> {
     names
 }
 
+fn shell(class: &[u16]) -> bool {
+    SHELL.iter().any(|name| name.encode_utf16().eq(class.iter().copied()))
+}
+
 /// The process behind a window that belongs to an app: not the shell, a tool window, something
 /// hidden or cloaked, or clip itself.
 fn app_pid(window: HWND) -> Option<u32> {
@@ -92,7 +101,7 @@ fn app_pid(window: HWND) -> Option<u32> {
         }
         let mut class = [0u16; 64];
         let len = GetClassNameW(window, &mut class) as usize;
-        if SHELL.contains(&String::from_utf16_lossy(&class[..len]).as_str()) {
+        if shell(&class[..len]) {
             return None;
         }
     }
@@ -339,6 +348,16 @@ mod tests {
         let start = Instant::now();
         assert_eq!(follow.tick(Some(1), Some(1), None, start), None);
         assert_eq!(follow.tick(None, Some(1), None, start + SETTLE * 3), None);
+    }
+
+    #[test]
+    fn only_whole_shell_class_names_are_excluded() {
+        let matches = |name: &str| shell(&name.encode_utf16().collect::<Vec<_>>());
+        assert!(SHELL.iter().all(|name| matches(name)));
+        assert!(!matches("Worker"));
+        assert!(!matches("WorkerW2"));
+        assert!(!matches("workerw"));
+        assert!(!shell(&[0xd800]));
     }
 
     #[test]
