@@ -314,17 +314,24 @@ pub fn trim(
             pcm.resize(length, 0);
         }
     }
-    let chosen: Vec<_> = tracks.iter().map(|&i| &all[i]).collect();
-    let mixed;
-    let (audio, names): (Result<Vec<_>>, Vec<&str>) = if mix && chosen.len() > 1 {
-        let parts: Vec<_> = chosen.iter().map(|(_, pcm)| pcm.as_slice()).collect();
-        mixed = chosen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" + ");
-        (aac(&parts, aac_rate).map(|packets| vec![packets]), vec![&mixed])
+    let combine = mix && tracks.len() > 1;
+    let audio: Result<Vec<_>> = if combine {
+        let parts: Vec<_> = tracks.iter().map(|&i| all[i].1.as_slice()).collect();
+        aac(&parts, aac_rate).map(|packets| vec![packets])
     } else {
-        let audio = chosen.iter().map(|(_, pcm)| aac(&[pcm], aac_rate)).collect();
-        (audio, chosen.iter().map(|(name, _)| name.as_str()).collect())
+        tracks.iter().map(|&i| aac(&[&all[i].1], aac_rate)).collect()
     };
     let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
+    // Only keep the names through muxing and any video retries, not the decoded PCM.
+    let labels: Vec<_> = all.into_iter().map(|(name, _)| name).collect();
+    let chosen: Vec<_> = tracks.iter().map(|&i| labels[i].as_str()).collect();
+    let mixed;
+    let names = if combine {
+        mixed = chosen.join(" + ");
+        vec![mixed.as_str()]
+    } else {
+        chosen
+    };
     let mastering = probe.mastering.filter(|_| format.codec == Codec::Hdr10);
     let write = |video: &[Arc<Packet>], format| {
         crate::save::write_mp4(out, video, format, &audio, &names, mastering)
@@ -339,6 +346,8 @@ pub fn trim(
                 break;
             }
             let bitrate = (format.bitrate as f64 * goal as f64 / size as f64 * 0.97) as u32;
+            // The previous video is already on disk. Don't keep both encodes at once.
+            drop(video);
             (video, format, _) = video_of(Some(bitrate))?;
             write(&video, format)?;
         }
