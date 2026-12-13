@@ -339,18 +339,14 @@ pub fn trim(
     Ok(())
 }
 
-/// The sound under each of the `spans` of frames kept, one after another, each as long as its frames
-/// so the parts after it stay in sync.
-fn heard(pcm: &[u8], spans: &[(i64, i64)]) -> Vec<u8> {
-    let mut kept = Vec::new();
-    for &(first, length) in spans {
-        let from = (first * RATE as i64 / SECOND) as usize * BLOCK;
-        let samples = (length * RATE as i64 / SECOND) as usize * BLOCK;
-        let part = pcm.get(from.min(pcm.len())..(from + samples).min(pcm.len())).unwrap_or_default();
-        kept.extend_from_slice(part);
-        kept.resize(kept.len() + samples - part.len(), 0);
-    }
-    kept
+/// Append one span to its lane, padding any missing tail so the next clip stays in sync.
+fn append_span(lane: &mut Vec<u8>, pcm: &[u8], (first, length): (i64, i64)) {
+    let from = pcm_bytes(first).min(pcm.len());
+    let bytes = pcm_bytes(length);
+    let end = lane.len() + bytes;
+    lane.reserve(bytes);
+    lane.extend_from_slice(&pcm[from..(from + bytes).min(pcm.len())]);
+    lane.resize(end, 0);
 }
 
 /// Writes the `clips` whole, one after another, to `out` in the first one's format, re-encoded on the
@@ -379,13 +375,15 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
         for (name, pcm) in tracks(clip)? {
             let lane = lanes.iter().enumerate().position(|(i, (named, _))| *named == name && !taken.contains(&i));
             let lane = lane.unwrap_or_else(|| {
-                lanes.push((name, vec![0; length]));
+                let mut lane = Vec::with_capacity(length + pcm_bytes(span.1));
+                lane.resize(length, 0);
+                lanes.push((name, lane));
                 lanes.len() - 1
             });
-            lanes[lane].1.extend(heard(&pcm, std::slice::from_ref(span)));
+            append_span(&mut lanes[lane].1, &pcm, *span);
             taken.push(lane);
         }
-        length += heard(&[], std::slice::from_ref(span)).len();
+        length += pcm_bytes(span.1);
         for (_, pcm) in &mut lanes {
             pcm.resize(length, 0);
         }
@@ -715,10 +713,23 @@ mod tests {
     fn kept_sound_follows_the_spans_and_pads_past_the_end_with_silence() {
         let second = RATE as usize * BLOCK;
         let pcm: Vec<u8> = (0..2 * second).map(|i| (i / second + 1) as u8).collect();
-        let kept = heard(&pcm, &[(SECOND, SECOND / 2), (SECOND + SECOND / 2, SECOND)]);
+        let mut kept = Vec::new();
+        append_span(&mut kept, &pcm, (SECOND, SECOND / 2));
+        append_span(&mut kept, &pcm, (SECOND + SECOND / 2, SECOND));
         assert_eq!(kept.len(), second * 3 / 2);
         assert!(kept[..second].iter().all(|&b| b == 2));
         assert!(kept[second..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn joining_a_late_lane_keeps_earlier_silence_and_appends_only_its_span() {
+        let frame = |n: i64| (n * SECOND + RATE as i64 - 1) / RATE as i64;
+        let mut lane = vec![0; BLOCK * 2];
+        let pcm = [[1; BLOCK], [2; BLOCK], [3; BLOCK]].concat();
+        append_span(&mut lane, &pcm, (frame(1), frame(1)));
+        append_span(&mut lane, &pcm, (frame(5), frame(2)));
+        append_span(&mut lane, &pcm, (0, 0));
+        assert_eq!(lane, [[0; BLOCK], [0; BLOCK], [2; BLOCK], [0; BLOCK], [0; BLOCK]].concat());
     }
 
     #[test]
@@ -734,7 +745,11 @@ mod tests {
         .unwrap();
         let full = [&[1; BLOCK * 3][..], &[2; BLOCK * 2], &[0; BLOCK * 2], &[3; BLOCK * 2]].concat();
         kept.resize(cuts.iter().map(|&(_, span)| pcm_bytes(span)).sum(), 0);
-        assert_eq!(kept, heard(&full, &cuts));
+        let mut expected = Vec::new();
+        for span in cuts {
+            append_span(&mut expected, &full, span);
+        }
+        assert_eq!(kept, expected);
         let late = kept_samples(&[(0, frame(1))], |put| {
             put(0, &[1; BLOCK * 3]);
             Err(E_FAIL.into())
