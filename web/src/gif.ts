@@ -234,23 +234,30 @@ function seek(video: HTMLVideoElement, t: number) {
 // median cut over 5 bit a channel colors, weighted by how often each shows up
 function median(counts: Uint32Array, size: number) {
   const channel = (key: number, c: number) => (key >> (10 - 5 * c)) & 31;
-  const keys = [...counts.keys()].filter((key) => counts[key] > 0);
+  // The 32,768 possible colors and their offsets fit in 16 bits. Split
+  // ranges of this one list instead of copying both halves of every box.
+  const keys = new Uint16Array(counts.length);
+  let length = 0;
+  for (let key = 0; key < counts.length; key++) if (counts[key]) keys[length++] = key;
   // A box's channel and score don't change until it splits. Compute them just once.
-  const boxFor = (keys: number[]) => {
-    const weight = keys.reduce((sum, key) => sum + counts[key], 0);
+  const boxFor = (start: number, end: number) => {
+    let weight = 0;
+    for (let i = start; i < end; i++) weight += counts[keys[i]];
     let best = { c: 0, range: -1 };
     for (let c = 0; c < 3; c++) {
       let [lo, hi] = [31, 0];
-      for (const key of keys) {
-        const v = channel(key, c);
+      for (let i = start; i < end; i++) {
+        const v = channel(keys[i], c);
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
       if (hi - lo > best.range) best = { c, range: hi - lo };
     }
-    return { keys, weight, c: best.c, score: keys.length > 1 ? weight * (best.range + 1) : 0 };
+    return { start, end, weight, c: best.c, score: end - start > 1 ? weight * (best.range + 1) : 0 };
   };
-  const boxes = [boxFor(keys)];
+  const boxes = [boxFor(0, length)];
+  const offsets = new Uint16Array(33);
+  const sorted = new Uint16Array(length);
   while (boxes.length < size) {
     let pick = -1;
     let score = 0;
@@ -258,19 +265,27 @@ function median(counts: Uint32Array, size: number) {
       if (box.score > score) [score, pick] = [box.score, i];
     });
     if (pick < 0) break;
-    const box = boxes[pick];
-    const { c } = box;
-    box.keys.sort((a, b) => channel(a, c) - channel(b, c));
+    const { c, start, end, weight } = boxes[pick];
+    // Stable counting sort on a 5-bit channel. Preserving ties matters:
+    // the same colors must land on each side of the weighted median.
+    offsets.fill(0);
+    for (let i = start; i < end; i++) offsets[channel(keys[i], c) + 1]++;
+    for (let i = 1; i < offsets.length; i++) offsets[i] += offsets[i - 1];
+    for (let i = start; i < end; i++) sorted[offsets[channel(keys[i], c)]++] = keys[i];
+    keys.set(sorted.subarray(0, end - start), start);
     let half = 0;
-    let cut = 0;
-    while (cut < box.keys.length - 1 && half + counts[box.keys[cut]] <= box.weight / 2) half += counts[box.keys[cut++]];
-    cut = Math.max(1, cut);
-    boxes.splice(pick, 1, boxFor(box.keys.slice(0, cut)), boxFor(box.keys.slice(cut)));
+    let cut = start;
+    while (cut < end - 1 && half + counts[keys[cut]] <= weight / 2) half += counts[keys[cut++]];
+    cut = Math.max(start + 1, cut);
+    boxes.splice(pick, 1, boxFor(start, cut), boxFor(cut, end));
   }
   const palette: number[] = [];
   for (const box of boxes) {
     const sum = [0, 0, 0];
-    for (const key of box.keys) for (let c = 0; c < 3; c++) sum[c] += ((channel(key, c) << 3) + 4) * counts[key];
+    for (let i = box.start; i < box.end; i++) {
+      const key = keys[i];
+      for (let c = 0; c < 3; c++) sum[c] += ((channel(key, c) << 3) + 4) * counts[key];
+    }
     palette.push(...sum.map((v) => Math.round(v / (box.weight || 1))));
   }
   if (!palette.length) palette.push(0, 0, 0);

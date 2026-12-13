@@ -103,3 +103,22 @@ test('GIF skips still rows between overlays without losing a later change in the
   // Frozen baseline covers palette, transparency, the middle edit and duplicate delays.
   assert.equal(createHash('sha256').update(data).digest('hex'), '97bb215ef201c1d5013189aade100b8e13ff685e6dacce6f4a3348356e1bcf94');
 });
+
+test('GIF keeps tied palette splits stable across all 32,768 colors', async () => {
+  const width = 256;
+  const height = 128;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const pixels = (frame) => {
+    // Shift each color through all four dither positions in its row.
+    for (let p = 0; p < width * height; p++) {
+      const key = (p & ~255) | ((p + frame) & 255);
+      rgba[4 * p] = ((key >> 10) << 3) + 4;
+      rgba[4 * p + 1] = (((key >> 5) & 31) << 3) + 4;
+      rgba[4 * p + 2] = ((key & 31) << 3) + 4;
+      rgba[4 * p + 3] = 255;
+    }
+    return rgba;
+  };
+  const { data } = await encodeGif(0, 4 / 15, { width, height, pixels });
+  assert.equal(createHash('sha256').update(data).digest('hex'), '8d85dce344ccf5ec53e6426e82ebde2c7bce0efbe3b03a8b321bfdadbf059bd1');
+});
