@@ -8,12 +8,23 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { choose, size, title } = await import('../web/src/types.ts');
+const { afterRemoval, choose, size, title } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Removal moves focus in display order, then wraps past the removed prefix', () => {
+  const [a, b, c, d, e] = Array.from({ length: 5 }, () => clip('Same label'));
+  const listed = Object.freeze([a, b, c, d, e]);
+  assert.equal(afterRemoval(listed, [c]), d);
+  assert.equal(afterRemoval(listed, [a, c]), d);
+  assert.equal(afterRemoval(listed, [e]), a);
+  assert.equal(afterRemoval(listed, [a, b, d, e]), c);
+  assert.equal(afterRemoval(listed, listed), undefined);
+  assert.equal(afterRemoval([a], [a]), undefined);
+});
 
 test('Name uses the displayed title, numeric runs, local collation, and stable ties', () => {
   const clips = Object.freeze([

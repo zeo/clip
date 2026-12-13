@@ -237,6 +237,13 @@ export function games(clips: Clip[]): Game[] {
   return [...found.values()];
 }
 
+// Removal keeps display order. After the last removed clip, wrap to the first
+// survivor: that's where the removed prefix and the visible list first differ.
+export function afterRemoval(clips: readonly Clip[], removed: readonly Clip[]): Clip | undefined {
+  const after = clips.indexOf(removed[removed.length - 1]) + 1;
+  return clips[after] ?? clips.find((clip, i) => clip !== removed[i]);
+}
+
 export function sessionCount(clips: Clip[]): number {
   return new Set(clips.map((clip) => clip.session)).size;
 }

@@ -2,7 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { at, clock, day, size, title, type Clip, type Query } from './types';
+  import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
 
   let {
@@ -99,7 +99,7 @@
     const gone = chosen.filter((clip) => !clip.source);
     if (gone.length < chosen.length) say(`Clips in other apps' folders stay, clip only reads them`, true);
     if (gone.length === 0) return;
-    const next = clips.find((clip, i) => !gone.includes(clip) && i > clips.indexOf(gone[gone.length - 1])) ?? clips.find((clip) => !gone.includes(clip));
+    const next = afterRemoval(clips, gone);
     discard(
       gone.map((clip) => clip.path),
       gone.length === 1 ? title(gone[0]) : `${gone.length} clips`
