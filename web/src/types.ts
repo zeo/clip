@@ -225,7 +225,7 @@ export function title(clip: Clip): string {
 }
 
 // clips arrive newest first, so games come out in order of their latest clip and keep their clips in that order
-export function games(clips: Clip[]): Game[] {
+export function games(clips: readonly Clip[]): Game[] {
   const found = new Map<string, Game>();
   for (const clip of clips) {
     if (clip.kind !== 'clip') continue;
@@ -235,6 +235,17 @@ export function games(clips: Clip[]): Game[] {
     game.bytes += clip.bytes;
   }
   return [...found.values()];
+}
+
+// Apply pending library edits without copying an untouched snapshot.
+export function withEdits(found: readonly Clip[], gone: ReadonlySet<string>, stars: ReadonlyMap<string, boolean>): readonly Clip[] {
+  if (!found.length) return found;
+  const kept = gone.size ? found.filter((clip) => !gone.has(clip.path)) : found;
+  if (!stars.size) return kept;
+  return kept.map((clip) => {
+    const starred = stars.get(clip.path);
+    return starred === undefined || starred === clip.starred ? clip : { ...clip, starred };
+  });
 }
 
 // Keep optimistic edits until disk catches up. For a batch, look for all
@@ -308,7 +319,7 @@ export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], numbe
   return counts;
 }
 
-export function choose(clips: Clip[], query: Query): Clip[] {
+export function choose(clips: readonly Clip[], query: Query): Clip[] {
   const since = shelfStarts()[query.show];
   const words = query.search.trim().toLowerCase();
   const kept = clips.filter(

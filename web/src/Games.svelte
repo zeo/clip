@@ -15,7 +15,7 @@
     onpick,
     onopen
   }: {
-    clips: Clip[];
+    clips: readonly Clip[];
     shown: Clip[];
     app: string | null;
     grouped: boolean;

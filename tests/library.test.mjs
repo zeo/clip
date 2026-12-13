@@ -10,7 +10,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, reconcile, shelfCounts, size, title } = await import('../web/src/types.ts');
+const { afterRemoval, choose, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -102,6 +102,32 @@ test('Stepping away releases pending track players without touching the next loa
   broken.onerror();
   await assert.rejects(bad.ready, (e) => e === 'bad file');
   bad.release();
+});
+
+test('Library edits share untouched snapshots and only replace the rows with changed stars', () => {
+  const found = Object.freeze([
+    Object.freeze({ path: 'a', starred: true }),
+    Object.freeze({ path: 'b', starred: false }),
+    Object.freeze({ path: 'a', starred: false })
+  ]);
+  const gone = new Set();
+  const stars = new Map();
+  assert.equal(withEdits(found, gone, stars), found);
+  gone.add('b');
+  stars.set('a', false);
+  const hidden = withEdits(found, gone, stars);
+  assert.deepEqual(hidden, [found[2], found[2]]);
+  assert.notEqual(hidden[0], found[0]);
+  assert.equal(hidden[1], found[2]);
+  stars.set('a', true);
+  gone.clear();
+  const visible = withEdits(found, gone, stars);
+  assert.equal(visible[0], found[0]);
+  assert.equal(visible[1], found[1]);
+  assert.equal(visible[2].starred, true);
+  assert.equal(found[2].starred, false);
+  stars.clear();
+  assert.equal(withEdits(found, gone, stars), found);
 });
 
 test('Refresh keeps pending removals and conflicting stars until the first matching clip catches up', () => {
