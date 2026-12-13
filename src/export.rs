@@ -575,33 +575,62 @@ pub fn picture(media: &IMFMediaType) -> Result<(u32, u32)> {
 /// Feed one tenth of a second at a time to the encoder. A single track can be
 /// borrowed directly. For a mix, clamp only after adding every track.
 fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+    fn clamped(value: i32) -> [u8; 2] {
+        (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()
+    }
+
+    // The usual game, desktop, voice and microphone tracks span the whole cut.
+    // Sum their samples together, without a second buffer of running totals.
+    fn direct<const N: usize>(parts: [&[u8]; N], at: usize, mixed: &mut [u8]) {
+        let end = at + mixed.len();
+        let lanes = parts.map(|part| part[at..end].as_chunks::<2>().0);
+        for (i, out) in mixed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *out = clamped(lanes.iter().map(|lane| i16::from_le_bytes(lane[i]) as i32).sum());
+        }
+    }
+
+    // More lanes or an uneven tail: add in track order, treating missing samples
+    // as silence. Bound the scratch space rather than holding a whole chunk of i32s.
+    fn general(parts: &[&[u8]], at: usize, mixed: &mut [u8]) {
+        const SAMPLES: usize = 256;
+        for (i, block) in mixed.as_chunks_mut::<2>().0.chunks_mut(SAMPLES).enumerate() {
+            let from = at + i * SAMPLES * 2;
+            let mut totals = [0i32; SAMPLES];
+            let sums = &mut totals[..block.len()];
+            for part in parts {
+                let tail = part.get(from..).unwrap_or_default();
+                for (sum, &sample) in sums.iter_mut().zip(tail.as_chunks::<2>().0) {
+                    *sum += i16::from_le_bytes(sample) as i32;
+                }
+            }
+            for (out, &value) in block.iter_mut().zip(sums.iter()) {
+                *out = clamped(value);
+            }
+        }
+    }
+
     let chunk = AUDIO_CHUNK;
-    let length = match parts {
-        [pcm] => pcm.len(),
-        _ => parts.iter().map(|part| part.len() / 2 * 2).max().unwrap_or(0),
-    };
-    let mut totals = Vec::new();
+    let pts = |at: usize| (at / BLOCK) as i64 * SECOND / RATE as i64;
+    if let [pcm] = parts {
+        for (i, part) in pcm.chunks(chunk).enumerate() {
+            put(pts(i * chunk), part)?;
+        }
+        return Ok(());
+    }
+
+    let common = parts.iter().map(|part| part.len()).min().unwrap_or(0);
+    let length = parts.iter().map(|part| part.len() / 2 * 2).max().unwrap_or(0);
     let mut mixed = Vec::new();
     for at in (0..length).step_by(chunk) {
         let end = (at + chunk).min(length);
-        let pts = (at / BLOCK) as i64 * SECOND / RATE as i64;
-        if let [pcm] = parts {
-            put(pts, &pcm[at..end])?;
-            continue;
+        mixed.resize(end - at, 0);
+        match parts {
+            [a, b] if end <= common => direct([a, b], at, &mut mixed),
+            [a, b, c] if end <= common => direct([a, b, c], at, &mut mixed),
+            [a, b, c, d] if end <= common => direct([a, b, c, d], at, &mut mixed),
+            _ => general(parts, at, &mut mixed),
         }
-        totals.clear();
-        totals.resize((end - at) / 2, 0i32);
-        for part in parts {
-            let tail = part.get(at..).unwrap_or_default();
-            for (total, sample) in totals.iter_mut().zip(tail.as_chunks::<2>().0) {
-                *total += i16::from_le_bytes(*sample) as i32;
-            }
-        }
-        mixed.resize(totals.len() * 2, 0);
-        for (sample, &value) in mixed.as_chunks_mut::<2>().0.iter_mut().zip(&totals) {
-            *sample = (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes();
-        }
-        put(pts, &mixed)?;
+        put(pts(at), &mixed)?;
     }
     Ok(())
 }
@@ -993,6 +1022,32 @@ mod tests {
         assert_eq!(&calls[0].1[chunk - 2..], &32000i16.to_le_bytes());
         assert_eq!(calls[1].0, SECOND / 10);
         assert_eq!(calls[1].1, [0, 128, 0, 0]);
+    }
+
+    #[test]
+    fn mixed_chunks_clamp_once_across_overlap_and_uneven_tails() {
+        let stereo = |left: i16, right: i16| [left.to_le_bytes(), right.to_le_bytes()].concat();
+        let lane = |value: i16| stereo(value, -value).repeat(2 * AUDIO_CHUNK / BLOCK + 1);
+        let (a, b, c, d) = (lane(30000), lane(30000), lane(-28000), lane(-31000));
+        let parts = [a.as_slice(), b.as_slice(), c.as_slice(), &d[..AUDIO_CHUNK]];
+        let clipped = stereo(i16::MAX, i16::MIN);
+        let three = stereo(32000, -32000);
+        for (n, first, second) in [(2, &clipped, &clipped), (3, &three, &three), (4, &stereo(1000, -1000), &three)] {
+            let mut calls = 0;
+            let result = audio_chunks(&parts[..n], |pts, bytes| {
+                calls += 1;
+                let expected = if calls == 1 { first } else { second };
+                assert_eq!(pts, (calls - 1) * SECOND / 10);
+                assert_eq!(bytes, expected.repeat(AUDIO_CHUNK / BLOCK));
+                if calls == 2 {
+                    Err(E_FAIL.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.unwrap_err().code(), E_FAIL);
+            assert_eq!(calls, 2);
+        }
     }
 
     #[test]
