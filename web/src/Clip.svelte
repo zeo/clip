@@ -3,6 +3,7 @@
   import { appWindow, fileSrc, invoke, listen } from './host';
   import { CANCELLED, LONGEST, gif } from './gif';
   import Icon from './Icon.svelte';
+  import { preparePlayers } from './players';
   import { at, clock, day, size, title, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
@@ -58,6 +59,8 @@
   // how many tracks the clip has, null until they're listed or when they can't be
   let listed = $state<number | null>(null);
   let loads = 0;
+  let closed = false;
+  let playback: ReturnType<typeof preparePlayers> | undefined;
   let dropping: ReturnType<typeof setTimeout> | undefined;
   let mix = $state(true);
   let busy = $state('');
@@ -136,54 +139,49 @@
   onMount(() => {
     load();
     return () => {
+      closed = true;
+      loads++;
       cancelFollow();
-      release(lanes.map((lane) => lane.audio));
+      release();
+      lanes = [];
       // stepping to the next clip keeps the screen filled, anything else gives the window back
       if (full) setTimeout(() => document.querySelector('.theater.full') || appWindow.setFullscreen(false));
     };
   });
 
   async function load() {
+    // Replace or undo may finish after the editor has been closed.
+    if (closed) return;
     const ticket = ++loads;
     // the cached wavs are about to be written again, so nothing may hold them open
-    release(lanes.map((lane) => lane.audio));
+    release();
     [lanes, listed, audioError, loading] = [[], null, '', true];
     try {
       const tracks = await invoke<Track[]>('track_audio', { path: clip.path });
       if (ticket !== loads) return;
       listed = tracks.length;
       // streamed from the cache, since a long clip's tracks decoded whole run to gigabytes
-      const made = tracks.map((track) => Object.assign(new Audio(), { preload: 'auto', src: `${fileSrc(track.path)}?v=${ticket}` }));
-      try {
-        await Promise.all(made.map(ready));
-      } catch (e) {
-        release(made);
-        throw e;
-      }
-      if (ticket !== loads) return release(made);
-      lanes = tracks.map((track, i) => ({ name: track.name, audio: made[i], peaks: outline(track.peaks), muted: false, solo: false }));
+      const made = preparePlayers(tracks.map((track) => `${fileSrc(track.path)}?v=${ticket}`));
+      playback = made;
+      await made.ready;
+      if (ticket !== loads) return;
+      lanes = tracks.map((track, i) => ({ name: track.name, audio: made.players[i], peaks: outline(track.peaks), muted: false, solo: false }));
     } catch (e) {
-      if (ticket === loads) audioError = String(e);
+      if (ticket === loads) {
+        release();
+        audioError = String(e);
+      }
     } finally {
       if (ticket === loads) loading = false;
     }
   }
 
-  const ready = (audio: HTMLAudioElement) =>
-    new Promise((resolve, reject) => {
-      audio.onloadedmetadata = resolve;
-      audio.onerror = () => reject(audio.error?.message || "the webview can't play it");
-    });
-
   const outline = (peaks: number[]) =>
     peaks.map((peak, i) => ((h) => `M${i} ${50 - h}V${50 + h}`)(Math.max(0.5, Math.sqrt(peak) * 48))).join('');
 
-  function release(tracks: HTMLAudioElement[]) {
-    for (const audio of tracks) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-    }
+  function release() {
+    playback?.release();
+    playback = undefined;
   }
 
   function silence() {

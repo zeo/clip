@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { preparePlayers } from '../web/src/players.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
 const hooks = registerHooks({
@@ -14,6 +15,46 @@ hooks.deregister();
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Stepping away releases pending track players without touching the next load', async (t) => {
+  const previous = globalThis.Audio;
+  t.after(() => { if (previous === undefined) delete globalThis.Audio; else globalThis.Audio = previous; });
+  globalThis.Audio = class {
+    calls = [];
+    pause() { this.calls.push('pause'); }
+    removeAttribute(key) { this.calls.push(key); delete this[key]; }
+    load() { this.calls.push('load'); }
+  };
+
+  const old = preparePlayers(['game', 'mic']);
+  const [game, mic] = old.players;
+  game.onloadedmetadata();
+  old.release();
+  const next = preparePlayers(['game']);
+  const [fresh] = next.players;
+  await old.ready;
+  old.release();
+  for (const player of [game, mic]) {
+    assert.equal(player.onloadedmetadata, null);
+    assert.equal(player.onerror, null);
+    assert.deepEqual(player.calls, ['pause', 'src', 'load']);
+  }
+  assert.equal(fresh.src, 'game');
+  assert.equal(fresh.preload, 'auto');
+  assert.deepEqual(fresh.calls, []);
+  fresh.onloadedmetadata();
+  await next.ready;
+  assert.equal(fresh.onerror, null);
+  next.release();
+  assert.deepEqual(fresh.calls, ['pause', 'src', 'load']);
+
+  const bad = preparePlayers(['game', 'mic']);
+  const [broken] = bad.players;
+  broken.error = { message: 'bad file' };
+  broken.onerror();
+  await assert.rejects(bad.ready, (e) => e === 'bad file');
+  bad.release();
+});
 
 test('Refresh keeps pending removals and conflicting stars until the first matching clip catches up', () => {
   const clips = Object.freeze([
