@@ -2,6 +2,15 @@
 
 dates are release-tag dates.
 
+## [0.1.7] - 2026-12-13
+
+### changes
+- the top-right hotkey confirmation now matches clip's interface
+- GIF exports keep less temporary frame data when changes are far apart, such as a timer and subtitles
+- the clip library does less work on refresh, when sorting by name, and when formatting file sizes
+- HDR screenshots, disk-backed clip saves, and audio trims use less temporary memory
+- paused recording and disabled League auto-clips no longer wake their background loops unnecessarily
+
 ## [0.1.6] - 2026-12-12
 
 ### fixes
