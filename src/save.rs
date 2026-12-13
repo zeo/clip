@@ -164,11 +164,7 @@ impl Writer {
     ) -> Result<()> {
         let base = self.base;
         let Some(Sink::Media { sink, video, lanes }) = &self.sink else { unreachable!("media sink") };
-        let mut sound: Vec<(u32, &Packet)> = Vec::new();
-        for (&lane, packets) in lanes.iter().zip(audio) {
-            sound.extend(packets.as_ref().iter().filter(|p| p.pts >= base).map(|p| (lane, &**p)));
-        }
-        interleave(*video, packets, sound, |stream, p| unsafe { write_sample(sink, stream, p, base) })
+        interleave(*video, packets, lanes, audio, base, |stream, p| unsafe { write_sample(sink, stream, p, base) })
     }
 
     /// Leaves the track names and the hdr10 screen beside a fragmented file, where [`recover`]
@@ -204,16 +200,31 @@ impl Writer {
     }
 }
 
-/// Keep decode order, taking any sound through the current frame before writing it.
-/// A loaded frame only needs to live through its write, not the entire audio batch.
+/// Merge one or two ordered audio lanes directly. Equal timestamps keep their
+/// original lane order, as in the stable sort for wide or out-of-order audio.
 fn interleave<P: AsRef<Packet>>(
     video: u32,
     packets: impl Iterator<Item = Result<P>>,
-    mut sound: Vec<(u32, &Packet)>,
+    lanes: &[u32],
+    audio: &[impl AsRef<[Arc<Packet>]>],
+    base: i64,
     mut write: impl FnMut(u32, &Packet) -> Result<()>,
 ) -> Result<()> {
-    sound.sort_by_key(|(_, p)| p.pts);
-    let mut sound = sound.into_iter().peekable();
+    let lanes = lanes.iter().copied().zip(audio.iter().map(AsRef::as_ref));
+    let sound = if lanes.len() <= 2 && lanes.clone().all(|(_, lane)| lane.is_sorted_by_key(|p| p.pts)) {
+        let mut lanes = lanes.map(|(id, lane)| (id, &lane[lane.partition_point(|p| p.pts < base)..]));
+        SoundOrder::Pair(lanes.next().unwrap_or((0, &[])), lanes.next().unwrap_or((0, &[])))
+    } else {
+        let mut sound: Vec<(u32, &Packet)> = Vec::new();
+        for (id, lane) in lanes {
+            sound.extend(lane.iter().filter(|p| p.pts >= base).map(|p| (id, &**p)));
+        }
+        sound.sort_by_key(|(_, p)| p.pts);
+        SoundOrder::Sorted(sound.into_iter())
+    };
+
+    // Load in decode order and release each frame before reading another.
+    let mut sound = sound.peekable();
     for loaded in packets {
         let loaded = loaded?;
         let packet = loaded.as_ref();
@@ -223,6 +234,30 @@ fn interleave<P: AsRef<Packet>>(
         write(video, packet)?;
     }
     sound.try_for_each(|(lane, p)| write(lane, p))
+}
+
+/// Borrow ordered packets directly, or walk the sorted fallback list.
+enum SoundOrder<'a> {
+    Pair((u32, &'a [Arc<Packet>]), (u32, &'a [Arc<Packet>])),
+    Sorted(std::vec::IntoIter<(u32, &'a Packet)>),
+}
+
+impl<'a> Iterator for SoundOrder<'a> {
+    type Item = (u32, &'a Packet);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Pair(left, right) => {
+                let (id, lane) = match (left.1.first(), right.1.first()) {
+                    (Some(x), Some(y)) if x.pts > y.pts => right,
+                    (Some(_), _) => left,
+                    _ => right,
+                };
+                Some((*id, lane.split_off_first()?.as_ref()))
+            }
+            Self::Sorted(packets) => packets.next(),
+        }
+    }
 }
 
 /// Media foundation's sink writer on `partial`, with the video and `lanes` aac streams set up.
@@ -1361,6 +1396,30 @@ mod tests {
     }
 
     #[test]
+    fn interleaving_skips_early_audio_and_preserves_every_tie_in_lane_order() {
+        let packet = |pts, id| Arc::new(Packet { pts, duration: 1, key: true, data: vec![id] });
+        let run = |audio: &[Vec<Arc<Packet>>]| {
+            let mut ids = Vec::new();
+            interleave(0, std::iter::once(Ok(packet(3, 5))), &[8, 2, 1], audio, 3, |lane, p| {
+                ids.push((lane, p.data[0]));
+                Ok(())
+            })
+            .unwrap();
+            ids
+        };
+        let mut audio = vec![vec![packet(1, 0), packet(3, 1), packet(3, 2)], vec![packet(3, 3), packet(4, 6)]];
+        let expected = [(8, 1), (8, 2), (2, 3), (0, 5), (2, 6)];
+        assert_eq!(run(&audio), expected);
+        audio[0].rotate_left(1); // out of order, so use the stable sort
+        audio[1].reverse();
+        assert_eq!(run(&audio), expected);
+        audio[1].reverse();
+        audio[0].rotate_right(1);
+        audio.push(vec![packet(3, 4)]);
+        assert_eq!(run(&audio), [(8, 1), (8, 2), (2, 3), (1, 4), (0, 5), (2, 6)]);
+    }
+
+    #[test]
     fn interleaving_releases_each_frame_before_loading_the_next() {
         let packet = |pts| Packet { pts, duration: 1, key: true, data: vec![7] };
         let mut last = std::sync::Weak::new();
@@ -1370,10 +1429,9 @@ mod tests {
             last = Arc::downgrade(&frame);
             Ok(frame)
         });
-        let sound = [packet(2), packet(1), packet(2), packet(5)];
-        let lanes = vec![(1, &sound[0]), (2, &sound[1]), (2, &sound[2]), (2, &sound[3])];
+        let sound = [vec![Arc::new(packet(2))], vec![Arc::new(packet(1)), Arc::new(packet(2)), Arc::new(packet(5))]];
         let mut written = Vec::new();
-        interleave(0, video, lanes, |lane, p| {
+        interleave(0, video, &[1, 2], &sound, 0, |lane, p| {
             written.push((lane, p.pts));
             Ok(())
         })
@@ -1385,7 +1443,7 @@ mod tests {
         let frames = [Ok(Arc::new(packet(0))), Err(Error::from_hresult(E_READ))];
         let video = frames.into_iter().chain(std::iter::from_fn(|| panic!("read past failure")));
         let mut written = Vec::new();
-        let error = interleave(0, video, vec![(1, &sound[0])], |lane, p| {
+        let error = interleave(0, video, &[1], &sound[..1], 0, |lane, p| {
             written.push((lane, p.pts));
             Ok(())
         })
