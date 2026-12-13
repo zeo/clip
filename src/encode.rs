@@ -510,14 +510,17 @@ pub fn parameter_sets(codec: Codec, access_unit: &[u8]) -> Vec<u8> {
 /// The NAL units of an Annex B access unit, without their start codes.
 pub fn nal_units(access_unit: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= access_unit.len() {
-        if access_unit[i..i + 3] == [0, 0, 1] {
-            starts.push(i + 3);
-            i += 3;
-        } else {
+    let mut i = 2;
+    while i < access_unit.len() {
+        if access_unit[i] == 0 {
             i += 1;
+            continue;
         }
+        if access_unit[i] == 1 && access_unit[i - 2..i] == [0, 0] {
+            starts.push(i + 1);
+        }
+        // A nonzero byte can't be either leading zero of the next start code.
+        i += 3;
     }
     let mut units = Vec::new();
     for (n, &start) in starts.iter().enumerate() {
@@ -540,6 +543,27 @@ pub fn is_hevc_parameter_set(unit: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{parameter_sets, Codec};
+
+    #[test]
+    fn start_codes_survive_mixed_prefixes_and_adjacent_empty_units() {
+        let bytes =
+            [9, 8, 7, 0, 0, 1, 0x46, 1, 0x50, 0, 0, 0, 1, 0, 0, 1, 0x26, 1, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0x02, 1, 0];
+        let expected = [&[0x46, 1, 0x50][..], &[0x26, 1, 0, 0, 3, 1], &[0x02, 1, 0]];
+        assert_eq!(super::nal_units(&bytes), expected);
+        for prefix in 0..=9 {
+            let mut padded = vec![0x80; prefix];
+            padded.extend_from_slice(&bytes);
+            assert_eq!(super::nal_units(&padded), expected);
+        }
+        for tail in [&[0, 0, 1][..], &[0, 0, 0, 1], &[0, 0, 1, 0, 0, 0, 1]] {
+            let mut frame = vec![0, 0, 1, 0x26, 1, 0x80];
+            frame.extend_from_slice(tail);
+            assert_eq!(super::nal_units(&frame), [&[0x26, 1, 0x80][..]]);
+        }
+        for short in [&[][..], &[0], &[0, 0], &[0, 0, 1], &[0, 0, 0, 1]] {
+            assert!(super::nal_units(short).is_empty());
+        }
+    }
 
     #[test]
     fn keeps_only_sps_and_pps() {
