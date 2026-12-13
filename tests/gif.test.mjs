@@ -78,3 +78,28 @@ test('GIF preserves packed bytes through dictionary resets, sparse updates and r
   // Frozen output of the original encoder, including palette, delays and transparency.
   assert.equal(createHash('sha256').update(data).digest('hex'), 'd17aabdd04a9f9f829ec1cea0eef0e09c47ec809e18922baf1c645824d1f5b5c');
 });
+
+test('GIF skips still rows between overlays without losing a later change in the gap', async () => {
+  const width = 64;
+  const height = 48;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const pixels = (frame) => {
+    const paint = (x, y, value) => {
+      const i = (y * width + x) * 4;
+      rgba[i] = value;
+      rgba[i + 3] = 255;
+    };
+    if (frame === 0) {
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) paint(x, y, y * 4);
+    } else if (frame !== 3 && frame !== 6) {
+      paint(3, 0, frame % 2 ? 255 : 0);
+      paint(56, height - 1, frame % 2 ? 0 : 255);
+      if (frame === 2 || frame === 5) paint(17, 26, frame === 2 ? 255 : 104);
+    }
+    return rgba;
+  };
+  const { data, progress } = await encodeGif(0, 7 / 15, { width, height, pixels });
+  assert.equal(progress, 100);
+  // Frozen baseline covers palette, transparency, the middle edit and duplicate delays.
+  assert.equal(createHash('sha256').update(data).digest('hex'), '97bb215ef201c1d5013189aade100b8e13ff685e6dacce6f4a3348356e1bcf94');
+});
