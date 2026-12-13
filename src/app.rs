@@ -716,10 +716,7 @@ fn commands(app: ceri::App) -> ceri::App {
             "drag_out",
             ceri::command!(|call, paths: Vec<PathBuf>| drag_out(&call.window, shared()?, paths)),
         )
-        .blocking_json_command(
-            "save_thumb",
-            ceri::command!(|path: PathBuf, jpeg: Vec<u8>| save_thumb(shared()?, path, jpeg)),
-        )
+        .blocking_json_command("save_thumb", ceri::command!(|call| save_thumb(shared()?, call)))
         .blocking_json_command("track_audio", ceri::command!(|path: PathBuf| track_audio(shared()?, path)))
         .blocking_json_command(
             "export",
@@ -1905,8 +1902,10 @@ fn drag_out(window: &str, shared: &Shared, paths: Vec<PathBuf>) -> Result<(), St
     dropped.recv().map_err(|e| e.to_string())?
 }
 
-fn save_thumb(shared: &Shared, path: PathBuf, jpeg: Vec<u8>) -> Result<PathBuf, String> {
+fn save_thumb(shared: &Shared, call: &CommandCall) -> Result<PathBuf, String> {
+    let path = call.header("clip").and_then(unescape).map(PathBuf::from).ok_or("the still came without its clip")?;
     listed(shared, &path)?;
+    let jpeg = call.body.as_deref().ok_or("the still has to come as bytes")?;
     if !jpeg.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Err("a still has to be a jpeg".into());
     }

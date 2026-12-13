@@ -38,8 +38,8 @@
     canvas.getContext('2d')?.drawImage(from, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.82));
     if (!blob) throw new Error('no still');
-    const jpeg = Array.from(new Uint8Array(await blob.arrayBuffer()));
-    return await invoke<string>('save_thumb', { path, jpeg });
+    const jpeg = new Uint8Array(await blob.arrayBuffer());
+    return await invoke<string>('save_thumb', jpeg, { headers: { clip: encodeURIComponent(path) } });
   }
 
   async function grab(path: string): Promise<string> {
