@@ -259,7 +259,6 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option
             let starred = marks.starred(folder, &path);
             let at = previews.map(|_| marks.marks(folder, &path)).unwrap_or_default();
             let thumb = previews.map(|dir| thumb(dir, &path, modified, meta.len())).filter(|thumb| thumb.is_file());
-            let icon = previews.map(|dir| icon(dir, &app)).filter(|icon| icon.is_file());
             let bytes = meta.len();
             Some(Clip {
                 path,
@@ -276,10 +275,22 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option
                 marks: at,
                 session: 0,
                 thumb,
-                icon,
+                icon: None,
             })
         })
         .collect();
+    if let Some(dir) = previews {
+        // Check once per app after the video probes, so even clips from different
+        // folders agree on the icon. Check again on every library refresh.
+        let mut icons = HashMap::new();
+        for clip in &mut clips {
+            let found = icons.entry(clip.app.as_str()).or_insert_with(|| {
+                let path = icon(dir, &clip.app);
+                path.is_file().then_some(path)
+            });
+            clip.icon = found.clone();
+        }
+    }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.modified));
     clips
 }
@@ -608,6 +619,40 @@ mod tests {
         let mut marks = Marks::default();
         clips.iter().for_each(|clip| marks.wrote(&clip.path));
         marks
+    }
+
+    #[test]
+    fn icons_follow_each_refresh_across_app_folders() {
+        let root = std::env::temp_dir().join(format!("clip-icons-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join("library");
+        let external = root.join("external");
+        let thumbs = root.join("thumbs");
+        let icon = icon(&thumbs, "Game");
+        std::fs::create_dir(root.join("icons")).unwrap();
+        for (index, dir) in [&folder, &external].into_iter().enumerate() {
+            for app in ["Game", "Other"] {
+                std::fs::create_dir_all(dir.join(app)).unwrap();
+                for n in 0..2 {
+                    std::fs::write(dir.join(app).join(format!("{app}-{index}-{n}.png")), b"image").unwrap();
+                }
+            }
+        }
+
+        let check = |present| {
+            let shown = list(&folder, std::slice::from_ref(&external), &Marks::default(), &thumbs);
+            assert_eq!(shown.len(), 8);
+            for item in shown {
+                let expected = (present && item.app == "Game").then_some(&icon);
+                assert_eq!(item.icon.as_ref(), expected);
+            }
+        };
+        check(false);
+        std::fs::write(&icon, b"icon").unwrap();
+        check(true);
+        std::fs::remove_file(icon.as_path()).unwrap();
+        check(false);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
