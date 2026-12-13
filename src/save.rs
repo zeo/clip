@@ -1004,12 +1004,7 @@ fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], put: impl FnOnce(&mut Vec<u8>) -
     Some(())
 }
 
-fn edit_into(
-    out: &mut Vec<u8>,
-    data: &[u8],
-    path: &[&[u8; 4]],
-    f: &mut impl FnMut(&mut Vec<u8>, &[u8]),
-) -> Option<()> {
+fn edit_into(out: &mut Vec<u8>, data: &[u8], path: &[&[u8; 4]], f: &mut impl FnMut(&mut Vec<u8>, &[u8])) -> Option<()> {
     for (kind, body) in boxes(data)? {
         write_box(out, &kind, |out| {
             match path {
@@ -1169,9 +1164,7 @@ mod tests {
     #[test]
     fn nested_edits_patch_every_size_without_touching_siblings() {
         let entry = |v: &[u8]| boxed(b"hvc1", &[&[7; 78][..], &boxed(b"hvcC", v), &boxed(b"skip", b"v")].concat());
-        let pair = |a: &[u8], b: &[u8]| {
-            boxed(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &entry(a), &entry(b)].concat())
-        };
+        let pair = |a: &[u8], b: &[u8]| boxed(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &entry(a), &entry(b)].concat());
         let path = [b"stsd", b"hvc1", b"hvcC"];
         let mut out = boxed(b"free", b"before");
         let mut expected = out.clone();
