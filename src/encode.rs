@@ -1,4 +1,5 @@
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, GUID};
@@ -152,6 +153,8 @@ pub struct Encoder {
     format: Format,
     /// for capture, the knob that forces a keyframe and the pts of the last one
     keys: Option<(ICodecAPI, Option<i64>)>,
+    /// Tells the quick panel when there is a video engine to measure.
+    _encoding: Option<Arc<()>>,
 }
 
 // hardware encoders answer within a frame or two, this only trips on a wedged driver
@@ -247,6 +250,7 @@ impl Encoder {
                 context: device.GetImmediateContext()?,
                 format,
                 keys: api.filter(|_| capture).map(|api| (api, None)),
+                _encoding: crate::cost::ENCODERS.track(choice.hardware),
             })
         }
     }

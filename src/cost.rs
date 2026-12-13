@@ -1,5 +1,6 @@
 //! What clip itself costs the machine, for the quick panel.
 
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -24,19 +25,48 @@ pub struct Cost {
     encoder: Option<f64>,
 }
 
+/// Capture and export can overlap. Only live hardware encoders own a strong reference;
+/// the panel can notice a stop and restart even when both happened between two reads.
+#[derive(Default)]
+pub struct Encoders(Mutex<Weak<()>>);
+
+pub static ENCODERS: Encoders = Encoders(Mutex::new(Weak::new()));
+
+impl Encoders {
+    pub fn track(&self, hardware: bool) -> Option<Arc<()>> {
+        hardware.then(|| {
+            let mut active = self.0.lock().expect("encoders poisoned");
+            active.upgrade().unwrap_or_else(|| {
+                let session = Arc::new(());
+                *active = Arc::downgrade(&session);
+                session
+            })
+        })
+    }
+
+    fn active(&self) -> Option<Weak<()>> {
+        let active = self.0.lock().expect("encoders poisoned");
+        (active.strong_count() != 0).then(|| active.clone())
+    }
+}
+
 pub struct Meter {
-    query: PDH_HQUERY,
-    counter: PDH_HCOUNTER,
+    gpu: Option<Query>,
     last: (Instant, u64),
 }
 
+struct Query {
+    active: Weak<()>,
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+}
+
 // the handles are only used by whoever holds the meter
-unsafe impl Send for Meter {}
+unsafe impl Send for Query {}
 
 impl Meter {
     pub fn new() -> Self {
-        let (query, counter) = encoder_query();
-        Self { query, counter, last: (Instant::now(), busy()) }
+        Self { gpu: encoder_query(), last: (Instant::now(), busy()) }
     }
 
     pub fn read(&mut self) -> Cost {
@@ -48,32 +78,43 @@ impl Meter {
     }
 
     fn encoder(&mut self) -> Option<f64> {
-        let busiest = unsafe { busiest(self.query, self.counter) };
+        if self.gpu.as_ref().is_none_or(|gpu| gpu.active.strong_count() == 0) {
+            self.gpu = encoder_query();
+        }
+        let gpu = self.gpu.as_ref()?;
+        let busiest = unsafe { busiest(gpu.query, gpu.counter) };
         // the encoder's engines only show up once a session uses them, so look again next time
         if busiest.is_err() {
-            unsafe { PdhCloseQuery(self.query) };
-            (self.query, self.counter) = encoder_query();
+            self.gpu = None;
+            self.gpu = encoder_query();
         }
         busiest.ok().flatten()
     }
 }
 
-impl Drop for Meter {
+impl Drop for Query {
     fn drop(&mut self) {
         unsafe { PdhCloseQuery(self.query) };
     }
 }
 
 /// The video encode engines this process uses, one instance per engine.
-fn encoder_query() -> (PDH_HQUERY, PDH_HCOUNTER) {
-    let (mut query, mut counter) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
+fn encoder_query() -> Option<Query> {
+    // The first PDH query can load several MB even when there is no GPU encoder.
+    let active = ENCODERS.active()?;
+    let mut query = PDH_HQUERY::default();
     let path = format!("\\GPU Engine(pid_{}_*engtype_VideoEncode)\\Utilization Percentage", std::process::id());
     unsafe {
-        PdhOpenQueryW(None, 0, &mut query);
-        PdhAddEnglishCounterW(query, &HSTRING::from(path), 0, &mut counter);
+        if PdhOpenQueryW(None, 0, &mut query) != 0 {
+            return None;
+        }
+        let mut gpu = Query { active, query, counter: PDH_HCOUNTER::default() };
+        if PdhAddEnglishCounterW(query, &HSTRING::from(path), 0, &mut gpu.counter) != 0 {
+            return None;
+        }
         PdhCollectQueryData(query);
+        Some(gpu)
     }
-    (query, counter)
 }
 
 /// The busiest engine since the last call, `Err` while there are none to read.
@@ -125,6 +166,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_overlapping_hardware_encoders_share_a_query_lifetime() {
+        let encoders = Encoders::default();
+        assert!(encoders.track(false).is_none());
+        assert!(encoders.active().is_none());
+
+        let capture = encoders.track(true).unwrap();
+        let first = encoders.active().unwrap();
+        let export = encoders.track(true).unwrap();
+        drop(capture);
+        assert!(first.ptr_eq(&encoders.active().unwrap()));
+        drop(export);
+        assert!(encoders.active().is_none());
+
+        let _resume = encoders.track(true).unwrap();
+        assert_eq!(first.strong_count(), 0);
+        assert!(!first.ptr_eq(&encoders.active().unwrap()));
+    }
+
+    #[test]
     fn reads_its_own_cost() {
         let mut meter = Meter::new();
         let spin = Instant::now();
@@ -136,5 +196,6 @@ mod tests {
         assert!(cost.memory > 1 << 20);
         // nothing encodes in a test
         assert_eq!(cost.encoder, None);
+        assert!(meter.gpu.is_none());
     }
 }
