@@ -1021,7 +1021,7 @@ fn record(
             .collect();
         marks.mark(&folder, &out, at);
         marks.wrote(&out);
-        trim(&folder, &mut marks, marks_file, thumbs, cap, keep_days);
+        trim(&folder, &mut marks, marks_file, cap, keep_days);
         app.emit("clips", ());
         Ok::<_, String>((saved, out))
     };
@@ -1081,7 +1081,7 @@ fn record(
             wrote(marks, marks_file, &path);
         }
         Spool::clear(&spool(&folder));
-        trim(&folder, &mut marks.lock().expect("marks poisoned"), marks_file, thumbs, cap, keep_days);
+        trim(&folder, &mut marks.lock().expect("marks poisoned"), marks_file, cap, keep_days);
     }
     let shoot = |recording: &Recording| {
         let folder = settings.lock().expect("settings poisoned").folder.clone();
@@ -1121,7 +1121,7 @@ fn record(
                 };
                 let mut marks = marks.lock().expect("marks poisoned");
                 marks.wrote(&out);
-                trim(&folder, &mut marks, marks_file, thumbs, cap, keep_days);
+                trim(&folder, &mut marks, marks_file, cap, keep_days);
                 app.emit("clips", ());
             }
             Err(e) => feedback(format!("Recording not saved: {e}"), true, window),
@@ -1486,7 +1486,7 @@ fn wrote(marks: &Mutex<Marks>, marks_file: &Path, out: &Path) {
 
 /// Deletes the oldest unstarred clips past `cap` GB or older than `keep_days`, 0 being no limit, then
 /// stores the library without them.
-fn trim(folder: &Path, marks: &mut Marks, marks_file: &Path, thumbs: &Path, cap: u32, keep_days: u32) {
+fn trim(folder: &Path, marks: &mut Marks, marks_file: &Path, cap: u32, keep_days: u32) {
     if cap != 0 || keep_days != 0 {
         let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64);
         let before = match keep_days {
@@ -1495,7 +1495,7 @@ fn trim(folder: &Path, marks: &mut Marks, marks_file: &Path, thumbs: &Path, cap:
         };
         // gigabytes as explorer and the window count them
         let cap = if cap == 0 { u64::MAX } else { (cap as u64) << 30 };
-        for gone in library::trim(&library::list(folder, &[], marks, thumbs), marks, cap, before) {
+        for gone in library::trim_folder(folder, marks, cap, before) {
             marks.forget(folder, &gone);
         }
     }

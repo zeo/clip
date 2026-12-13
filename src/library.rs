@@ -210,22 +210,37 @@ fn folder_name(dir: &Path) -> String {
 /// reads, newest first and grouped into sessions. A file in a source that the clips folder has a copy
 /// of, by name and size, shows once.
 pub fn list(folder: &Path, sources: &[PathBuf], marks: &Marks, thumbs: &Path) -> Vec<Clip> {
+    let mut clips = inventory(folder, sources, marks, Some(thumbs));
+    let sessions = sessions(&clips.iter().map(|clip| (clip.app.as_str(), clip.modified)).collect::<Vec<_>>());
+    clips.iter_mut().zip(sessions).for_each(|(clip, session)| clip.session = session);
+    clips
+}
+
+/// Cleanup uses the same files, metadata and newest-first ordering as the library, but
+/// doesn't need to open the videos or look up thumbnails, icons, marks or sessions.
+pub fn trim_folder(folder: &Path, marks: &Marks, cap: u64, before: u64) -> Vec<PathBuf> {
+    trim(&inventory(folder, &[], marks, None), marks, cap, before)
+}
+
+fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option<&Path>) -> Vec<Clip> {
     // clips saved before clip sorted them by app were all of the desktop
     let mut found: Vec<_> = scan(folder, "desktop").into_iter().map(|(entry, app)| (entry, app, None)).collect();
-    let mut seen: HashSet<PathBuf> = found.iter().map(|(entry, ..)| entry.path()).collect();
-    let mut copies: HashSet<(String, u64)> = found
-        .iter()
-        .filter_map(|(entry, ..)| {
-            Some((entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().ok()?.len()))
-        })
-        .collect();
-    for source in sources {
-        let name = folder_name(source);
-        for (entry, app) in scan(source, &name) {
-            let copy =
-                (entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().map_or(0, |meta| meta.len()));
-            if seen.insert(entry.path()) && copies.insert(copy) {
-                found.push((entry, app, Some(name.clone())));
+    if !sources.is_empty() {
+        let mut seen: HashSet<PathBuf> = found.iter().map(|(entry, ..)| entry.path()).collect();
+        let mut copies: HashSet<(String, u64)> = found
+            .iter()
+            .filter_map(|(entry, ..)| {
+                Some((entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().ok()?.len()))
+            })
+            .collect();
+        for source in sources {
+            let name = folder_name(source);
+            for (entry, app) in scan(source, &name) {
+                let copy =
+                    (entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().map_or(0, |meta| meta.len()));
+                if seen.insert(entry.path()) && copies.insert(copy) {
+                    found.push((entry, app, Some(name.clone())));
+                }
             }
         }
     }
@@ -237,12 +252,14 @@ pub fn list(folder: &Path, sources: &[PathBuf], marks: &Marks, thumbs: &Path) ->
             let path = entry.path();
             let kind = kind(&path)?;
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let probe = (kind == Kind::Clip).then(|| crate::save::probe(&path)).and_then(Result::ok);
+            let probe =
+                (previews.is_some() && kind == Kind::Clip).then(|| crate::save::probe(&path)).and_then(Result::ok);
             let (seconds, fps) = probe.as_ref().map_or((0.0, 0.0), |probe| (probe.seconds, probe.fps));
             let hdr = probe.is_some_and(|probe| probe.mastering.is_some());
-            let (starred, at) = (marks.starred(folder, &path), marks.marks(folder, &path));
-            let thumb = Some(thumb(thumbs, &path, modified, meta.len())).filter(|thumb| thumb.is_file());
-            let icon = Some(icon(thumbs, &app)).filter(|icon| icon.is_file());
+            let starred = marks.starred(folder, &path);
+            let at = previews.map(|_| marks.marks(folder, &path)).unwrap_or_default();
+            let thumb = previews.map(|dir| thumb(dir, &path, modified, meta.len())).filter(|thumb| thumb.is_file());
+            let icon = previews.map(|dir| icon(dir, &app)).filter(|icon| icon.is_file());
             let bytes = meta.len();
             Some(Clip {
                 path,
@@ -264,8 +281,6 @@ pub fn list(folder: &Path, sources: &[PathBuf], marks: &Marks, thumbs: &Path) ->
         })
         .collect();
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.modified));
-    let sessions = sessions(&clips.iter().map(|clip| (clip.app.as_str(), clip.modified)).collect::<Vec<_>>());
-    clips.iter_mut().zip(sessions).for_each(|(clip, session)| clip.session = session);
     clips
 }
 
@@ -593,6 +608,41 @@ mod tests {
         let mut marks = Marks::default();
         clips.iter().for_each(|clip| marks.wrote(&clip.path));
         marks
+    }
+
+    #[test]
+    fn cleanup_inventory_keeps_the_library_order_and_protections() {
+        let folder = std::env::temp_dir().join(format!("clip-inventory-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let game = folder.join("Game");
+        let thumbs = folder.join("thumbs");
+        std::fs::create_dir(&game).unwrap();
+        let starred = game.join("first.MP4");
+        let other = folder.join("other.mp4");
+        let mut marks = Marks::default();
+        for path in [&starred, &other, &game.join("next.mp4"), &game.join("shot.png")] {
+            std::fs::write(path, b"clip").unwrap();
+            if path != &other {
+                marks.wrote(path);
+            }
+        }
+        std::fs::File::options().write(true).open(&starred).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        marks.star(&folder, &starred, true);
+        marks.mark(&folder, &starred, vec![1.0]);
+        std::fs::write(game.join(format!("live.mp4{PART}")), b"open").unwrap();
+
+        let shown = list(&folder, &[], &marks, &thumbs);
+        let cleanup = inventory(&folder, &[], &marks, None);
+        let keys = |clips: &[Clip]| {
+            clips.iter().map(|c| (c.path.clone(), c.bytes, c.modified, c.kind, c.starred)).collect::<Vec<_>>()
+        };
+        assert_eq!(cleanup.len(), 4);
+        assert_eq!(keys(&cleanup), keys(&shown));
+        assert!(shown.iter().any(|c| c.starred && c.marks == [1.0]));
+        assert!(cleanup.iter().all(|c| c.marks.is_empty()));
+        assert!(trim_folder(&folder, &marks, 0, u64::MAX).is_empty());
+        assert!(cleanup.iter().all(|c| c.path.is_file()));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
