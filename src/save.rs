@@ -49,7 +49,7 @@ pub fn write_held(
         .iter()
         .map(|lane| &lane[lane.partition_point(|p| p.pts < first.pts)..lane.partition_point(|p| p.pts < end)])
         .collect();
-    let mut writer = Writer::open(path, &*first.load().map_err(io)?, format, lanes.len(), false)?;
+    let writer = Writer::open(path, &*first.load().map_err(io)?, format, lanes.len(), false)?;
     let mut stretches = packets.chunks(STRETCH).peekable();
     while let Some(stretch) = stretches.next() {
         // sound only up to the stretch's newest frame, the rest goes with the next one
@@ -65,12 +65,12 @@ pub fn write_held(
                 read(now)
             })
             .collect::<Result<Vec<_>>>()?;
-        writer.write(&read(stretch)?, &sound)?;
+        writer.write_media(stretch.iter().map(|p| p.load().map_err(io)), &sound)?;
     }
     writer.finish(names, mastering)
 }
 
-/// video packets read back at a time, about 10 s at 60 fps
+/// Video frames per batch of sound, about 10 s at 60 fps. Video itself loads one frame at a time.
 const STRETCH: usize = 600;
 
 const E_RENAME: windows::core::HRESULT = windows::core::HRESULT(0x8007_0050_u32 as i32);
@@ -123,24 +123,26 @@ impl Writer {
     /// Writes video packets in decode order with each lane's sound, interleaved by time so players
     /// never wait on one track to reach another.
     pub fn write(&mut self, packets: &[Arc<Packet>], audio: &[Vec<Arc<Packet>>]) -> Result<()> {
+        if let Some(Sink::Own(own)) = self.sink.as_mut() {
+            return own.write(packets, audio, self.base).map_err(|e| Error::new(E_WRITE, e.to_string()));
+        }
+        self.write_media(packets.iter().map(Ok), audio)
+    }
+
+    /// The sink copies each packet before taking the next one. Disk-backed saves can load
+    /// just one video frame at a time, keeping the same audio batches as in-memory recordings.
+    fn write_media<P: AsRef<Packet>>(
+        &self,
+        packets: impl Iterator<Item = Result<P>>,
+        audio: &[Vec<Arc<Packet>>],
+    ) -> Result<()> {
         let base = self.base;
-        let (sink, video, lanes) = match self.sink.as_mut().expect("open until finished") {
-            Sink::Media { sink, video, lanes } => (sink, *video, lanes),
-            Sink::Own(own) => return own.write(packets, audio, base).map_err(|e| Error::new(E_WRITE, e.to_string())),
-        };
+        let Some(Sink::Media { sink, video, lanes }) = &self.sink else { unreachable!("media sink") };
         let mut sound: Vec<(u32, &Packet)> = Vec::new();
         for (&lane, packets) in lanes.iter().zip(audio) {
             sound.extend(packets.iter().filter(|p| p.pts >= base).map(|p| (lane, &**p)));
         }
-        sound.sort_by_key(|(_, p)| p.pts);
-        let mut sound = sound.into_iter().peekable();
-        for packet in packets {
-            while let Some((lane, p)) = sound.next_if(|(_, p)| p.pts <= packet.pts) {
-                unsafe { write_sample(sink, lane, p, base)? };
-            }
-            unsafe { write_sample(sink, video, packet, base)? };
-        }
-        sound.try_for_each(|(lane, p)| unsafe { write_sample(sink, lane, p, base) })
+        interleave(*video, packets, sound, |stream, p| unsafe { write_sample(sink, stream, p, base) })
     }
 
     /// Leaves the track names and the hdr10 screen beside a fragmented file, where [`recover`]
@@ -174,6 +176,27 @@ impl Writer {
                 std::fs::rename(&self.partial, &self.path).map_err(|e| Error::new(E_RENAME, e.to_string()))
             })
     }
+}
+
+/// Keep decode order, taking any sound through the current frame before writing it.
+/// A loaded frame only needs to live through its write, not the entire audio batch.
+fn interleave<P: AsRef<Packet>>(
+    video: u32,
+    packets: impl Iterator<Item = Result<P>>,
+    mut sound: Vec<(u32, &Packet)>,
+    mut write: impl FnMut(u32, &Packet) -> Result<()>,
+) -> Result<()> {
+    sound.sort_by_key(|(_, p)| p.pts);
+    let mut sound = sound.into_iter().peekable();
+    for loaded in packets {
+        let loaded = loaded?;
+        let packet = loaded.as_ref();
+        while let Some((lane, p)) = sound.next_if(|(_, p)| p.pts <= packet.pts) {
+            write(lane, p)?;
+        }
+        write(video, packet)?;
+    }
+    sound.try_for_each(|(lane, p)| write(lane, p))
 }
 
 /// Media foundation's sink writer on `partial`, with the video and `lanes` aac streams set up.
@@ -1003,6 +1026,40 @@ mod tests {
         max: 1000.0,
         average: 400.0,
     };
+
+    #[test]
+    fn interleaving_releases_each_frame_before_loading_the_next() {
+        let packet = |pts| Packet { pts, duration: 1, key: true, data: vec![7] };
+        let mut last = std::sync::Weak::new();
+        let video = [0, 2, 4].into_iter().map(|pts| {
+            assert!(last.upgrade().is_none());
+            let frame = Arc::new(packet(pts));
+            last = Arc::downgrade(&frame);
+            Ok(frame)
+        });
+        let sound = [packet(2), packet(1), packet(2), packet(5)];
+        let lanes = vec![(1, &sound[0]), (2, &sound[1]), (2, &sound[2]), (2, &sound[3])];
+        let mut written = Vec::new();
+        interleave(0, video, lanes, |lane, p| {
+            written.push((lane, p.pts));
+            Ok(())
+        })
+        .unwrap();
+        assert!(last.upgrade().is_none());
+        assert_eq!(written, [(0, 0), (2, 1), (1, 2), (2, 2), (0, 2), (0, 4), (2, 5)]);
+
+        // A failed read must not flush the remaining sound or request another frame.
+        let frames = [Ok(Arc::new(packet(0))), Err(Error::from_hresult(E_READ))];
+        let video = frames.into_iter().chain(std::iter::from_fn(|| panic!("read past failure")));
+        let mut written = Vec::new();
+        let error = interleave(0, video, vec![(1, &sound[0])], |lane, p| {
+            written.push((lane, p.pts));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), E_READ);
+        assert_eq!(written, [(0, 0)]);
+    }
 
     #[test]
     fn a_failed_finish_keeps_the_recording_for_recovery() {
