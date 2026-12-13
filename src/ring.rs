@@ -250,6 +250,9 @@ impl Keep {
 /// Whole GOPs are evicted from the front so any snapshot decodes on its own.
 pub struct Ring {
     packets: VecDeque<Held>,
+    /// Live keys in the initial run of keyframes. For AAC, the packet queue is the entire index.
+    prefix: std::ops::Range<usize>,
+    /// Keys after the first non-key packet.
     keys: VecDeque<i64>,
     span: i64,
     /// Highest timestamp ever followed by an earlier packet in this ring.
@@ -258,7 +261,7 @@ pub struct Ring {
 
 impl Ring {
     pub fn new(span: i64) -> Self {
-        Self { packets: VecDeque::new(), keys: VecDeque::new(), span, ordered_after: i64::MIN }
+        Self { packets: VecDeque::new(), prefix: 0..0, keys: VecDeque::new(), span, ordered_after: i64::MIN }
     }
 
     pub fn push(&mut self, packet: impl Into<Held>) {
@@ -269,25 +272,61 @@ impl Ring {
             _ => {}
         }
         if held.key {
-            self.keys.push_back(held.pts);
+            if self.prefix.end == self.packets.len() {
+                self.prefix.end += 1;
+            } else {
+                self.keys.push_back(held.pts);
+            }
         }
         let end = held.pts + held.duration;
         self.packets.push_back(held);
-        while self.keys.len() > 1 && end - self.keys[1] >= self.span {
-            self.keys.pop_front();
-            while self.packets.front().is_some_and(|p| p.pts < self.keys[0]) {
+        while let Some(at) = self.second_key() {
+            if end - at < self.span {
+                break;
+            }
+            if self.prefix.is_empty() {
+                self.keys.pop_front();
+            } else {
+                self.prefix.start += 1;
+            }
+            // Equal or reordered timestamps can keep an expired key's packet in the queue.
+            let before = self.packets.len();
+            while self.packets.front().is_some_and(|p| p.pts < at) {
                 self.packets.pop_front();
             }
+            let removed = before - self.packets.len();
+            self.prefix.start = self.prefix.start.saturating_sub(removed);
+            self.prefix.end = self.prefix.end.saturating_sub(removed);
+        }
+    }
+
+    fn second_key(&self) -> Option<i64> {
+        match self.prefix.len() {
+            0 => self.keys.get(1).copied(),
+            1 => self.keys.front().copied(),
+            _ => Some(self.packets[self.prefix.start + 1].pts),
         }
     }
 
     /// Packets from the last keyframe at or before `since` through the newest one.
     pub fn since(&self, since: i64) -> Vec<Held> {
-        let start = self.keys.iter().rev().find(|&&k| k <= since).or(self.keys.front()).copied();
-        let Some(start) = start else {
+        // At MIN, either a MIN key matches or we fall back to the first live key.
+        // Eviction leaves the front packet at or above the first live key's timestamp.
+        if since == i64::MIN {
+            return self.packets.iter().cloned().collect();
+        }
+        let prefix = self.packets.range(self.prefix.clone()).map(|p| p.pts);
+        let mut keys = prefix.chain(self.keys.iter().copied());
+        let Some(start) = keys.clone().rfind(|&k| k <= since).or_else(|| keys.next()) else {
             return Vec::new();
         };
-        self.packets.iter().skip_while(|p| p.pts < start).cloned().collect()
+        // Above every backwards step, the lower bound is safe to find by bisection.
+        let from = if start > self.ordered_after {
+            self.packets.partition_point(|p| p.pts < start)
+        } else {
+            self.packets.iter().take_while(|p| p.pts < start).count()
+        };
+        self.packets.range(from..).cloned().collect()
     }
 
     pub fn end(&self) -> Option<i64> {
@@ -427,6 +466,27 @@ mod tests {
                 assert_eq!(ids(&fresh(&ring, after, upto)), ids(&old));
             }
         }
+    }
+
+    #[test]
+    fn adjacent_keys_share_the_packet_index_until_the_first_non_key() {
+        let mut ring = Ring::new(3);
+        let push = |ring: &mut Ring, pts, key| ring.push(Packet { pts, duration: 1, key, data: vec![] });
+        let times = |ring: &Ring, since| ring.since(since).iter().map(|p| p.pts).collect::<Vec<_>>();
+        for pts in [0, 1, 1, 2] {
+            push(&mut ring, pts, true);
+        }
+        assert_eq!(ring.keys.capacity(), 0);
+        push(&mut ring, 3, false);
+        assert_eq!(times(&ring, 1), [1, 1, 2, 3]);
+        push(&mut ring, 4, true);
+        assert_eq!(times(&ring, 3), [2, 3, 4]);
+        push(&mut ring, 5, false);
+        push(&mut ring, 3, true);
+        assert_eq!(times(&ring, 4), [3, 4, 5, 3]);
+        push(&mut ring, 6, false);
+        assert_eq!(times(&ring, i64::MIN), [4, 5, 3, 6]);
+        assert_eq!(ring.keys.len(), 1);
     }
 
     #[test]
