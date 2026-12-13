@@ -288,8 +288,28 @@ const orders: Partial<Record<Query['sort'], (a: Clip, b: Clip) => number>> = {
   game: (a, b) => a.app.localeCompare(b.app) || b.modified - a.modified
 };
 
+const shelfStarts = () => ({ all: 0, starred: 0, images: 0, today: new Date().setHours(0, 0, 0, 0), week: lastWeek() });
+
+// Count the unsearched shelves together rather than building five filtered lists.
+export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], number> {
+  const since = shelfStarts();
+  const counts = { all: 0, starred: 0, today: 0, week: 0, images: 0 };
+  for (const clip of clips) {
+    const { modified } = clip;
+    if (clip.kind === 'image') {
+      if (modified >= since.images) counts.images++;
+      continue;
+    }
+    if (modified >= since.all) counts.all++;
+    if (modified >= since.starred && clip.starred) counts.starred++;
+    if (modified >= since.today) counts.today++;
+    if (modified >= since.week) counts.week++;
+  }
+  return counts;
+}
+
 export function choose(clips: Clip[], query: Query): Clip[] {
-  const since = { all: 0, starred: 0, images: 0, today: new Date().setHours(0, 0, 0, 0), week: lastWeek() }[query.show];
+  const since = shelfStarts()[query.show];
   const words = query.search.trim().toLowerCase();
   const kept = clips.filter(
     (clip) =>

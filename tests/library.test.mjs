@@ -10,7 +10,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, reconcile, size, title } = await import('../web/src/types.ts');
+const { afterRemoval, choose, reconcile, shelfCounts, size, title } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -144,6 +144,41 @@ test('Removal moves focus in display order, then wraps past the removed prefix',
   assert.equal(afterRemoval(listed, [a, b, d, e]), c);
   assert.equal(afterRemoval(listed, listed), undefined);
   assert.equal(afterRemoval([a], [a]), undefined);
+});
+
+test('Sidebar counts match unsearched shelves at local midnight and the rolling week boundary', (t) => {
+  const now = new Date(2026, 2, 29, 12, 34, 56).getTime();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const midnight = new Date(now).setHours(0, 0, 0, 0);
+  const week = now - 7 * 864e5;
+  const clips = Object.freeze([
+    { kind: 'clip', modified: midnight - 1, starred: true },
+    { kind: 'clip', modified: midnight },
+    { kind: 'clip', modified: week - 1, starred: true },
+    { kind: 'clip', modified: week },
+    { kind: 'clip', modified: 0 },
+    { kind: 'clip', modified: now + 1, starred: true },
+    { kind: 'clip', modified: -1, starred: true },
+    { kind: 'image', modified: now, starred: true },
+    { kind: 'image', modified: -1 }
+  ]);
+  const counts = shelfCounts(clips);
+  assert.deepEqual(counts, { all: 6, starred: 3, today: 2, week: 4, images: 1 });
+  for (const [show, count] of Object.entries(counts)) {
+    assert.equal(choose(clips, { show, search: '', sort: 'newest' }).length, count);
+  }
+  t.mock.timers.tick(1);
+  assert.equal(shelfCounts(clips).week, 3);
+});
+
+test('Counting shelves visits each timestamp once', () => {
+  let reads = 0;
+  const clips = Array.from({ length: 256 }, () => ({
+    kind: 'clip',
+    get modified() { reads++; return 0; }
+  }));
+  assert.equal(shelfCounts(clips).all, clips.length);
+  assert.equal(reads, clips.length);
 });
 
 test('Name uses the displayed title, numeric runs, local collation, and stable ties', () => {

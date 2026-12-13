@@ -11,7 +11,7 @@
   import Icon from './Icon.svelte';
   import Preferences from './Preferences.svelte';
   import Tour from './Tour.svelte';
-  import { ACTIONS, choose, chord, does, games, GB, length, quality, reconcile, sentence, size, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
+  import { ACTIONS, choose, chord, does, games, GB, length, quality, reconcile, sentence, shelfCounts, size, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
@@ -80,7 +80,7 @@
   // what's in the clips folder, which the storage limit and the meter are about
   const ours = $derived(clips.filter((clip) => !clip.source));
   const used = $derived(ours.reduce((sum, clip) => sum + clip.bytes, 0));
-  const counts = $derived(Object.fromEntries(shelves.map(([id]) => [id, choose(clips, { show: id, sort: 'newest', search: '' }).length])));
+  const counts = $derived(shelfCounts(clips));
   const failed = $derived(!status.recording && !status.paused && !['starting', 'waiting for a game'].includes(status.message));
   const hero = $derived(status.recording ? art(status.app)?.hero : null);
   const crumbs = $derived(
