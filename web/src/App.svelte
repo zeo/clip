@@ -60,7 +60,10 @@
   let siblings = $state<string[]>([]);
   const step = $derived.by(() => {
     const at = siblings.indexOf(opened ?? '');
-    const near = (n: number) => (at < 0 ? undefined : clips.find((clip) => clip.path === siblings[at + n]));
+    const near = (n: number) => {
+      const path = at < 0 ? undefined : siblings[at + n];
+      return path === undefined ? undefined : clips.find((clip) => clip.path === path);
+    };
     return { prev: near(-1), next: near(1) };
   });
   function open(clip: Clip, list?: Clip[]) {
