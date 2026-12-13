@@ -44,17 +44,33 @@ fn read_tracks(
     tracks: &[usize],
     mut each: impl FnMut(String, Vec<u8>) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
+    walk_tracks(path, tracks, |reader, stream, name, selected| {
+        let keep = spans.map(|cuts| if selected { cuts } else { &[] });
+        let pcm = decode(reader, stream, keep).map_err(unreadable)?;
+        each(name, pcm)
+    })
+}
+
+fn unreadable(e: windows::core::Error) -> String {
+    format!("can't read the clip's audio: {}", e.message())
+}
+
+fn walk_tracks(
+    path: &Path,
+    tracks: &[usize],
+    mut each: impl FnMut(&IMFSourceReader, u32, String, bool) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
     let names = crate::save::probe(path).map(|probe| probe.tracks).unwrap_or_default();
-    let unreadable = |e: windows::core::Error| format!("can't read the clip's audio: {}", e.message());
     let reader = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) }.map_err(unreadable)?;
     let streams = unsafe { audio_streams(&reader, path) }.map_err(unreadable)?;
     let invalid = tracks.iter().find(|&&i| i >= streams.len());
     for (i, stream) in streams.into_iter().enumerate() {
         // Still decode every lane: a read error takes precedence over an invalid selection.
-        let keep = spans.map(|cuts| if invalid.is_none() && tracks.contains(&i) { cuts } else { &[] });
-        let pcm = decode(&reader, stream, keep).map_err(unreadable)?;
-        let name = names.get(i).filter(|name| !name.is_empty()).cloned();
-        each(name.unwrap_or_else(|| format!("track {}", i + 1)), pcm)?;
+        let selected = invalid.is_none() && tracks.contains(&i);
+        unsafe { reader.SetCurrentMediaType(stream, None, &audio_type(MFAudioFormat_PCM).map_err(unreadable)?) }
+            .map_err(unreadable)?;
+        let name = names.get(i).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("track {}", i + 1));
+        each(&reader, stream, name, selected)?;
     }
     if let Some(i) = invalid {
         return Err(format!("the clip has no track {i}"));
@@ -63,7 +79,6 @@ fn read_tracks(
 }
 
 fn decode(reader: &IMFSourceReader, stream: u32, spans: Option<&[(i64, i64)]>) -> Result<Vec<u8>> {
-    unsafe { reader.SetCurrentMediaType(stream, None, &audio_type(MFAudioFormat_PCM)?)? };
     if let Some(spans) = spans {
         return kept_samples(spans, |put| each_sample(reader, stream, put));
     }
@@ -360,7 +375,7 @@ pub fn trim(
     Ok(())
 }
 
-/// Append one span to its lane, padding any missing tail so the next clip stays in sync.
+#[cfg(test)]
 fn append_span(lane: &mut Vec<u8>, pcm: &[u8], (first, length): (i64, i64)) {
     let from = pcm_bytes(first).min(pcm.len());
     let bytes = pcm_bytes(length);
@@ -368,6 +383,82 @@ fn append_span(lane: &mut Vec<u8>, pcm: &[u8], (first, length): (i64, i64)) {
     lane.reserve(bytes);
     lane.extend_from_slice(&pcm[from..(from + bytes).min(pcm.len())]);
     lane.resize(end, 0);
+}
+
+// Thirty whole 100 ms encoder chunks per page. Never grow a whole lane by
+// copying earlier clips; a page with no samples doesn't need any PCM storage.
+const JOIN_BLOCK: usize = 30 * AUDIO_CHUNK;
+const AUDIO_CHUNK: usize = RATE as usize / 10 * BLOCK;
+
+struct Joined {
+    pages: Vec<Vec<u8>>,
+    length: usize,
+}
+
+impl Joined {
+    fn append(
+        &mut self,
+        base: usize,
+        (first, length): (i64, i64),
+        read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>,
+    ) -> Result<()> {
+        let from = pcm_bytes(first);
+        let until = from + pcm_bytes(length);
+        let mut end = 0;
+        read(&mut |time, data| {
+            // As in decode, a later packet leaves silence and an overlap appends.
+            let start = end.max(pcm_bytes(time.max(0)));
+            end = start + data.len();
+            let lo = start.max(from);
+            let hi = end.min(until);
+            if lo < hi {
+                self.write(base + (lo - from), &data[lo - start..hi - start]);
+            }
+        })
+    }
+
+    fn write(&mut self, mut at: usize, mut data: &[u8]) {
+        while !data.is_empty() {
+            let index = at / JOIN_BLOCK;
+            let offset = at % JOIN_BLOCK;
+            if self.pages.len() <= index {
+                self.pages.resize_with(index + 1, Vec::new);
+            }
+            let page = &mut self.pages[index];
+            if page.is_empty() {
+                page.reserve_exact(JOIN_BLOCK.min(self.length - index * JOIN_BLOCK));
+            }
+            page.resize(offset, 0);
+            let n = data.len().min(JOIN_BLOCK - offset);
+            page.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            at += n;
+        }
+    }
+
+    fn chunks(self, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+        let mut pages = self.pages.into_iter();
+        let mut silence = Vec::new();
+        let mut page = Vec::new();
+        for at in (0..self.length).step_by(AUDIO_CHUNK) {
+            let offset = at % JOIN_BLOCK;
+            if offset == 0 {
+                page = pages.next().unwrap_or_default();
+                if !page.is_empty() {
+                    page.resize(JOIN_BLOCK.min(self.length - at), 0);
+                }
+            }
+            let n = AUDIO_CHUNK.min(self.length - at);
+            let pcm = if page.is_empty() {
+                silence.resize(n, 0);
+                &silence[..]
+            } else {
+                &page[offset..offset + n]
+            };
+            put((at / BLOCK) as i64 * SECOND / RATE as i64, pcm)?;
+        }
+        Ok(())
+    }
 }
 
 /// Writes the `clips` whole, one after another, to `out` in the first one's format, re-encoded on the
@@ -389,32 +480,33 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
         E_INVALIDARG => format!("{}, join clips recorded alike", e.message()),
         _ => format!("can't re-encode the video: {}", e.message()),
     })?;
-    let mut lanes: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut length = 0;
+    let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
+    let mut lanes: Vec<(String, Joined)> = Vec::new();
+    let mut base = 0;
     for (clip, span) in clips.iter().zip(&spans) {
         let mut taken = Vec::new();
-        for (name, pcm) in tracks(clip)? {
+        walk_tracks(clip, &[], |reader, stream, name, _| {
             let lane = lanes.iter().enumerate().position(|(i, (named, _))| *named == name && !taken.contains(&i));
             let lane = lane.unwrap_or_else(|| {
-                let mut lane = Vec::with_capacity(length + pcm_bytes(span.1));
-                lane.resize(length, 0);
-                lanes.push((name, lane));
+                lanes.push((name, Joined { pages: Vec::new(), length }));
                 lanes.len() - 1
             });
-            append_span(&mut lanes[lane].1, &pcm, *span);
+            lanes[lane].1.append(base, *span, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
             taken.push(lane);
-        }
-        length += pcm_bytes(span.1);
-        for (_, pcm) in &mut lanes {
-            pcm.resize(length, 0);
-        }
+            Ok(())
+        })?;
+        base += pcm_bytes(span.1);
     }
-    let audio = lanes
-        .iter()
-        .map(|(_, pcm)| aac(&[pcm], AAC_BYTES_PER_SECOND))
-        .collect::<Result<Vec<_>>>()
-        .map_err(|e| format!("can't encode the audio: {}", e.message()))?;
-    let names: Vec<&str> = lanes.iter().map(|(name, _)| name.as_str()).collect();
+    // Read every input before encoding. Release each PCM page as the encoder consumes it.
+    let mut audio = Vec::with_capacity(lanes.len());
+    let mut labels = Vec::with_capacity(lanes.len());
+    for (name, lane) in lanes {
+        let packets = encode_audio(AAC_BYTES_PER_SECOND, |put| lane.chunks(put))
+            .map_err(|e| format!("can't encode the audio: {}", e.message()))?;
+        audio.push(packets);
+        labels.push(name);
+    }
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let mastering =
         crate::save::probe(&clips[0]).ok().and_then(|probe| probe.mastering).filter(|_| format.codec == Codec::Hdr10);
     crate::save::write_mp4(out, &video, format, &audio, &names, mastering)
@@ -483,7 +575,7 @@ pub fn picture(media: &IMFMediaType) -> Result<(u32, u32)> {
 /// Feed one tenth of a second at a time to the encoder. A single track can be
 /// borrowed directly. For a mix, clamp only after adding every track.
 fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
-    let chunk = RATE as usize / 10 * BLOCK;
+    let chunk = AUDIO_CHUNK;
     let length = match parts {
         [pcm] => pcm.len(),
         _ => parts.iter().map(|part| part.len() / 2 * 2).max().unwrap_or(0),
@@ -515,9 +607,16 @@ fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) 
 }
 
 fn aac(parts: &[&[u8]], bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
+    encode_audio(bytes_per_second, |put| audio_chunks(parts, put))
+}
+
+fn encode_audio(
+    bytes_per_second: u32,
+    read: impl FnOnce(&mut dyn FnMut(i64, &[u8]) -> Result<()>) -> Result<()>,
+) -> Result<Vec<Arc<Packet>>> {
     let mut encoder = Aac::at(bytes_per_second)?;
     let mut packets = Vec::new();
-    audio_chunks(parts, |pts, part| {
+    read(&mut |pts, part| {
         packets.extend(encoder.encode(pts, part)?);
         Ok(())
     })?;
@@ -751,6 +850,55 @@ mod tests {
         append_span(&mut lane, &pcm, (frame(5), frame(2)));
         append_span(&mut lane, &pcm, (0, 0));
         assert_eq!(lane, [[0; BLOCK], [0; BLOCK], [2; BLOCK], [0; BLOCK], [0; BLOCK]].concat());
+    }
+
+    #[test]
+    fn joined_pages_cross_boundaries_and_keep_gaps_and_overlaps_sample_exact() {
+        let length = JOIN_BLOCK * 4 + BLOCK * 7;
+        let mut lane = Joined { pages: Vec::new(), length };
+        let base = JOIN_BLOCK * 2 - BLOCK;
+        let mut expected = vec![0; length];
+        let first = [[1; BLOCK], [2; BLOCK], [3; BLOCK]].concat();
+        let tick = |frames: i64| (frames * SECOND + RATE as i64 - 1) / RATE as i64;
+        lane.append(base, (tick(1), tick(7)), |put| {
+            put(-1, &first);
+            put(tick(5), &[4; BLOCK]);
+            put(tick(4), &first);
+            Ok(())
+        })
+        .unwrap();
+        expected[base..base + 2 * BLOCK].copy_from_slice(&first[BLOCK..]);
+        expected[base + 4 * BLOCK..base + 5 * BLOCK].fill(4);
+        expected[base + 5 * BLOCK..base + 7 * BLOCK].copy_from_slice(&first[..2 * BLOCK]);
+        assert!(lane.pages[0].is_empty());
+        assert_eq!(lane.pages.len(), 3);
+
+        let mut at = 0;
+        lane.chunks(|pts, data| {
+            assert_eq!(pts, (at / BLOCK) as i64 * SECOND / RATE as i64);
+            assert_eq!(data.len(), (length - at).min(RATE as usize / 10 * BLOCK));
+            assert_eq!(data, &expected[at..at + data.len()]);
+            at += data.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(at, length);
+    }
+
+    #[test]
+    fn failed_join_read_does_not_reserve_the_whole_lane_or_stop_at_the_cut() {
+        let mut lane = Joined { pages: Vec::new(), length: JOIN_BLOCK * 200 };
+        let result = lane.append(0, (0, SECOND), |put| {
+            put(0, &[7; 4096]);
+            put(2 * SECOND, &[1; BLOCK]);
+            Err(E_FAIL.into())
+        });
+        assert_eq!(result.unwrap_err().code(), E_FAIL);
+        assert_eq!(lane.pages.len(), 1);
+        assert_eq!(lane.pages[0], [7; 4096]);
+        assert!(lane.pages[0].capacity() <= JOIN_BLOCK);
+        let error = lane.chunks(|_, _| Err(E_ABORT.into())).unwrap_err();
+        assert_eq!(error.code(), E_ABORT);
     }
 
     #[test]
