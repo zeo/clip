@@ -122,3 +122,22 @@ test('GIF keeps tied palette splits stable across all 32,768 colors', async () =
   const { data } = await encodeGif(0, 4 / 15, { width, height, pixels });
   assert.equal(createHash('sha256').update(data).digest('hex'), '8d85dce344ccf5ec53e6426e82ebde2c7bce0efbe3b03a8b321bfdadbf059bd1');
 });
+
+test('GIF holds a large first frame across output growth and a multi-byte delay', async () => {
+  const width = 320;
+  const height = 240;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  let seed = 42;
+  for (let i = 0; i < rgba.length; i += 4) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    rgba[i] = seed >>> 24;
+    rgba[i + 1] = (seed >>> 16) & 255;
+    rgba[i + 2] = (seed >>> 8) & 255;
+    rgba[i + 3] = 255;
+  }
+  const { data } = await encodeGif(0, 3.25, { width, height, pixels: () => rgba });
+  assert.ok(data.length > 65536);
+  const control = data.indexOf(Buffer.from([0x21, 0xf9, 4, 0x05]));
+  assert.notEqual(control, -1);
+  assert.equal(data.readUInt16LE(control + 4), 325);
+});

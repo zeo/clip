@@ -137,9 +137,10 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   }
 
   const palette = median(counts, CLEAR);
-  const nearest = new Int16Array(1 << 15).fill(-1);
+  // Only 0..254 are palette indices; CLEAR also means "not mapped yet".
+  const nearest = new Uint8Array(counts.length).fill(CLEAR);
   const index = (key: number) => {
-    if (nearest[key] >= 0) return nearest[key];
+    if (nearest[key] !== CLEAR) return nearest[key];
     const r = ((key >> 10) << 3) + 4;
     const g = (((key >> 5) & 31) << 3) + 4;
     const b = ((key & 31) << 3) + 4;
@@ -161,40 +162,39 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   for (let i = 0; i < 768; i++) out.byte(palette[i] ?? 0);
   out.put(0x21, 0xff, 11, ...[...'NETSCAPE2.0'].map((c) => c.charCodeAt(0)), 3, 1, 0, 0, 0);
 
-  const shown = new Int16Array(width * height).fill(-1);
-  const pixels = new Uint8Array(width * height);
-  const delta = new Uint8Array(width * height);
-  let pending: { left: number; top: number; w: number; h: number; data: Uint8Array } | null = null;
+  // Each sampled frame owns its keys. Reuse the 16-bit screen as two
+  // 8-bit maps: the last displayed colors and the current changes.
+  const shown = new Uint8Array(screen.buffer, 0, screen.length).fill(CLEAR);
+  const pixels = new Uint8Array(screen.buffer, screen.length);
+  // Encode changed pixels immediately, then patch the delay when we know
+  // how many duplicate samples follow. Keep an offset: the output can grow.
+  let delayAt = -1;
   let since = 0;
-  const flush = (upto: number) => {
-    if (!pending) return;
+  const hold = (upto: number) => {
+    if (delayAt < 0) return;
     const delay = (upto === count ? duration : ticks(upto)) - ticks(since);
-    out.put(0x21, 0xf9, 4, 0x05);
-    out.word(delay);
-    out.put(CLEAR, 0, 0x2c);
-    out.word(pending.left);
-    out.word(pending.top);
-    out.word(pending.w);
-    out.word(pending.h);
-    out.put(0);
-    lzw(pending.data, out, codes);
-    since = upto;
+    out.data[delayAt] = delay & 255;
+    out.data[delayAt + 1] = delay >> 8;
   };
   for (let i = 0; i < frames.length; i++) {
     if (cancelled()) throw CANCELLED;
     const frame = frames[i];
+    // Sparse frames skip some rows inside the rectangle. Clear their stale pixels.
+    if (frame.rows) pixels.fill(CLEAR);
     let [left, top, right, bottom] = [width, height, -1, -1];
     for (let j = 0, read = 0; read < frame.keys.length; j++) {
       const y = frame.rows ? frame.rows[j] : frame.top + j;
       for (let x = 0, p = y * width; x < width; x++, p++) {
         const k = index(frame.keys[read++]);
-        pixels[p] = k;
-        if (shown[p] !== k) {
-          if (x < left) left = x;
-          if (x > right) right = x;
-          if (y < top) top = y;
-          bottom = y;
+        if (shown[p] === k) {
+          pixels[p] = CLEAR;
+          continue;
         }
+        shown[p] = pixels[p] = k;
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        bottom = y;
       }
     }
     // A 15 s, 480×270 export can hold 55 MiB in sampled frames. Release each as the output grows.
@@ -206,19 +206,28 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
     if (right < 0) continue;
     const w = right - left + 1;
     const h = bottom - top + 1;
-    // Write the previous changed frame before reusing its storage.
-    flush(i);
-    const data = delta.subarray(0, w * h);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const p = (top + y) * width + left + x;
-        if (shown[p] === pixels[p]) data[y * w + x] = CLEAR;
-        else data[y * w + x] = shown[p] = pixels[p];
+    hold(i);
+    since = i;
+    out.put(0x21, 0xf9, 4, 0x05);
+    delayAt = out.length;
+    out.word(0);
+    out.put(CLEAR, 0, 0x2c);
+    out.word(left);
+    out.word(top);
+    out.word(w);
+    out.word(h);
+    out.put(0);
+    // Compact partial-width rows in place, always toward the start.
+    const start = top * width + left;
+    if (w !== width) {
+      for (let y = 1; y < h; y++) {
+        const row = start + y * width;
+        pixels.copyWithin(start + y * w, row, row + w);
       }
     }
-    pending = { left, top, w, h, data };
+    lzw(pixels.subarray(start, start + w * h), out, codes);
   }
-  flush(frames.length);
+  hold(frames.length);
   out.put(0x3b);
   return out.view();
 }
