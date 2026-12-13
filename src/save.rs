@@ -360,9 +360,18 @@ impl Fragments {
         };
         let start = self.file.seek(SeekFrom::End(0))?;
         let size = moof(0).len() as u64;
-        let media: Vec<u8> = runs.iter().flatten().flat_map(|(sample, _)| sample.data.iter().copied()).collect();
-        // one write, so a crash leaves at most one cut off fragment, which a rebuild leaves out
-        self.file.write_all(&[moof(start + size + 8), boxed(b"mdat", &media)].concat())?;
+        // Append the mdat directly to the header. Keep one write for crash recovery without
+        // making separate full-sized copies of the media, boxed media and finished fragment.
+        let bytes = runs.iter().flatten().map(|(sample, _)| sample.data.len()).sum::<usize>();
+        let mdat = u32::try_from(bytes + 8).map_err(|_| invalid())?;
+        let mut fragment = moof(start + size + 8);
+        fragment.reserve_exact(mdat as usize);
+        fragment.extend_from_slice(&mdat.to_be_bytes());
+        fragment.extend_from_slice(b"mdat");
+        for (sample, _) in runs.iter().flatten() {
+            fragment.extend_from_slice(&sample.data);
+        }
+        self.file.write_all(&fragment)?;
         for (track, run) in self.tracks.iter_mut().zip(&runs) {
             track.decoded += run.iter().map(|&(_, duration)| duration as u64).sum::<u64>();
         }
@@ -381,8 +390,14 @@ impl Track {
 /// An Annex B access unit as an mp4 sample: each NAL unit after its length. The parameter sets stay
 /// in the sample entry's hvcC alone, as media foundation's writer leaves them.
 fn length_prefixed(access_unit: &[u8]) -> Vec<u8> {
-    let units = nal_units(access_unit).into_iter().filter(|unit| !is_hevc_parameter_set(unit));
-    units.flat_map(|unit| [&(unit.len() as u32).to_be_bytes()[..], unit].concat()).collect()
+    let mut units = nal_units(access_unit);
+    units.retain(|unit| !is_hevc_parameter_set(unit));
+    let mut sample = Vec::with_capacity(units.iter().map(|unit| 4 + unit.len()).sum());
+    for unit in units {
+        sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+        sample.extend_from_slice(unit);
+    }
+    sample
 }
 
 /// The moov body of a plain mp4 with its samples taken out and an mvex added, ready for fragments,
@@ -1329,6 +1344,18 @@ mod tests {
         own.write(&[], &[sound[4..].to_vec(), Vec::new()], 1_000).unwrap();
         own.flush().unwrap();
         drop(own);
+        // Complete mdat boxes contain the video before the audio, including the final flush.
+        let fragmented = std::fs::read(&path).unwrap();
+        let data: Vec<_> = boxes(&fragmented)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(kind, data)| (&kind == b"mdat").then_some(data))
+            .collect();
+        assert_eq!(data.len(), 4);
+        assert_eq!(data[0], [&[0, 0, 0, 3, 0x46, 1, 0x50, 0, 0, 0, 4, 0x26, 1, 5, 5][..], &[0; 6]].concat());
+        assert_eq!(data[1], [&[0, 0, 0, 3, 0x02, 1, 9][..], &[1; 7], &[2; 8]].concat());
+        assert_eq!(data[2], [3; 9]);
+        assert_eq!(data[3], [&[0, 0, 0, 4, 0x02, 1, 8, 8][..], &[4; 10]].concat());
         defragment(&path).unwrap();
         assert_eq!(frame_sizes(&path).unwrap(), [vec![6, 7, 8, 9, 10], vec![]]);
         let moov = moov_of(&path).unwrap();
