@@ -34,7 +34,11 @@
     {@const sessions = sessionCount(game.clips)}
     {@const list = shown.filter((clip) => clip.app === game.app)}
     <header class="banner">
-      {#if found?.hero}<img src={fileSrc(found.hero)} alt="" draggable="false" />{:else}<Thumb clip={newest} badge={false} />{/if}
+      {#if found?.hero}
+        <img src={fileSrc(found.hero)} alt="" draggable="false" />
+      {:else}
+        {#key newest.path}<Thumb clip={newest} badge={false} />{/key}
+      {/if}
       {#if found?.logo}<img class="banner-logo" src={fileSrc(found.logo)} alt={game.app} draggable="false" />{/if}
       <div class="banner-foot">
         {#if !found?.logo}

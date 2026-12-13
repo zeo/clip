@@ -1,60 +1,54 @@
 <script lang="ts" module>
   import { fileSrc, invoke } from './host';
+  import { queueStill, waitForVideo, type StillTask } from './stills';
 
   const LONG_SIDE = 640;
-  // stills are made one at a time, so the library holds at most one media player of its own
-  let queue: Promise<unknown> = Promise.resolve();
 
-  function still(path: string, image: boolean): Promise<string> {
-    const next = queue.then(() => (image ? picture(path) : grab(path)));
-    queue = next.catch(() => {});
-    return next;
-  }
-
-  // a file the player never answers for would hold up every still after it
-  const PATIENCE = 15_000;
-
-  function once(video: HTMLVideoElement, event: string): Promise<void> {
-    return new Promise((done, fail) => {
-      const late = setTimeout(() => fail(new Error(`${video.src} gave no ${event} in ${PATIENCE / 1000} s`)), PATIENCE);
-      video.addEventListener(event, () => (clearTimeout(late), done()), { once: true });
-      video.addEventListener('error', () => (clearTimeout(late), fail(new Error(`can't read ${video.src}`))), { once: true });
-    });
-  }
-
-  async function picture(path: string): Promise<string> {
+  async function picture(path: string, task: StillTask): Promise<string> {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.src = fileSrc(path);
-    await img.decode();
-    return keep(path, img, img.naturalWidth, img.naturalHeight);
+    await new Promise<void>((done, fail) => {
+      task.interrupt = (error) => {
+        img.removeAttribute('src');
+        fail(error);
+      };
+      img.decode().then(done, fail);
+    }).finally(() => {
+      task.interrupt = undefined;
+    });
+    return keep(path, img, img.naturalWidth, img.naturalHeight, task);
   }
 
-  async function keep(path: string, from: CanvasImageSource, width: number, height: number): Promise<string> {
+  async function keep(path: string, from: CanvasImageSource, width: number, height: number, task: StillTask): Promise<string> {
+    if (task.cancelled) throw task.cancelled;
     const scale = Math.min(1, LONG_SIDE / Math.max(width, height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
     canvas.getContext('2d')?.drawImage(from, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.82));
+    if (task.cancelled) throw task.cancelled;
     if (!blob) throw new Error('no still');
     const jpeg = new Uint8Array(await blob.arrayBuffer());
+    // Once submitted, let the cache write finish before the next still starts.
+    if (task.cancelled) throw task.cancelled;
     return await invoke<string>('save_thumb', jpeg, { headers: { clip: encodeURIComponent(path) } });
   }
 
-  async function grab(path: string): Promise<string> {
+  async function grab(path: string, task: StillTask): Promise<string> {
     const video = document.createElement('video');
     // the asset protocol answers with this window's origin, so the canvas stays readable
     video.crossOrigin = 'anonymous';
     video.muted = true;
     try {
-      const loaded = once(video, 'loadeddata');
-      video.src = fileSrc(path);
-      await loaded;
-      const seeked = once(video, 'seeked');
-      video.currentTime = Math.min(1, video.duration / 2);
-      await seeked;
-      return await keep(path, video, video.videoWidth, video.videoHeight);
+      await waitForVideo(video, 'loadeddata', task, () => {
+        video.src = fileSrc(path);
+      });
+      await waitForVideo(video, 'seeked', task, () => {
+        video.currentTime = Math.min(1, video.duration / 2);
+      });
+      return await keep(path, video, video.videoWidth, video.videoHeight, task);
     } finally {
       video.removeAttribute('src');
       video.load();
@@ -72,11 +66,15 @@
 
   function watch(node: HTMLElement) {
     if (clip.thumb) return;
+    let destroyed = false;
+    let cancel: (() => void) | undefined;
     const io = new IntersectionObserver(
       ([entry]) => {
-        if (!entry.isIntersecting) return;
+        if (destroyed || cancel || !entry.isIntersecting) return;
         io.disconnect();
-        still(clip.path, clip.kind === 'image').then(
+        const { path, kind } = clip;
+        cancel = queueStill(
+          (task) => (kind === 'image' ? picture(path, task) : grab(path, task)),
           (thumb) => (made = thumb),
           () => (failed = true)
         );
@@ -84,7 +82,13 @@
       { rootMargin: '200px' }
     );
     io.observe(node);
-    return { destroy: () => io.disconnect() };
+    return {
+      destroy() {
+        destroyed = true;
+        io.disconnect();
+        cancel?.();
+      }
+    };
   }
 </script>
 

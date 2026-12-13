@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { preparePlayers } from '../web/src/players.ts';
+import { queueStill, waitForVideo } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
 const hooks = registerHooks({
@@ -15,6 +16,53 @@ hooks.deregister();
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
+  const events = [];
+  const first = Promise.withResolvers();
+  let owner;
+  const add = (name, make) => queueStill(
+    (task) => { events.push(name); return make(task); },
+    (thumb) => events.push(thumb),
+    () => events.push('failed')
+  );
+  const leave = add('old', (task) => { owner = task; return first.promise; });
+  const skip = add('pending', () => Promise.resolve('hidden.jpg'));
+  add('broken', () => Promise.reject(new Error('save')));
+  const fresh = Promise.withResolvers();
+  add('same path', () => fresh.promise);
+  await Promise.resolve();
+  skip();
+  leave();
+  assert.ok(owner.cancelled);
+  assert.deepEqual(events, ['old']);
+  first.resolve('old.jpg'); // a submitted write still finishes before the next one
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old', 'broken', 'failed', 'same path']);
+  leave();
+  fresh.resolve('fresh.jpg');
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ['old', 'broken', 'failed', 'same path', 'fresh.jpg']);
+});
+
+test('Video waits detach on cancellation, load failure and success', async () => {
+  for (const event of ['loadeddata', 'seeked']) {
+    const video = {};
+    const owner = {};
+    const handler = 'on' + event;
+    const waiting = waitForVideo(video, event, owner, () => {});
+    owner.interrupt(new Error('cancelled'));
+    await assert.rejects(waiting, /cancelled/);
+    assert.equal(video[handler], null);
+    assert.equal(video.onerror, null);
+    assert.equal(owner.interrupt, undefined);
+    await assert.rejects(waitForVideo(video, event, {}, () => { throw new Error('load'); }), /load/);
+    await assert.rejects(waitForVideo(video, event, {}, () => video.onerror()), /can't read/);
+    await waitForVideo(video, event, {}, () => video[handler]());
+    assert.equal(video[handler], null);
+    assert.equal(video.onerror, null);
+  }
+});
 
 test('Stepping away releases pending track players without touching the next load', async (t) => {
   const previous = globalThis.Audio;
