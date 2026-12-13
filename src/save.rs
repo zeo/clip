@@ -716,18 +716,29 @@ fn plain(moov: &[u8], moofs: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
         longest = longest.max(shown);
         let stbl = table(child(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?, samples);
         let (tkhd, mdhd) = (widened(tkhd, 8, shown)?, widened(mdhd, 4, media)?);
-        let trak = edit(trak, &[b"mdia", b"minf", b"stbl"], &mut |_| stbl.clone())?;
+        // Widen the small headers before installing the potentially large sample table.
+        let trak = edit(trak, &[b"tkhd"], &mut |_| tkhd.clone())?;
         let trak = edit(&trak, &[b"mdia", b"mdhd"], &mut |_| mdhd.clone())?;
-        traks.push(boxed(b"trak", &edit(&trak, &[b"tkhd"], &mut |_| tkhd.clone())?));
+        traks.push((trak, stbl));
     }
-    let mut out = boxed(b"mvhd", &widened(mvhd, 4, longest)?);
-    for (kind, body) in boxes(moov)? {
-        if !matches!(&kind, b"mvhd" | b"trak" | b"mvex") {
-            out.extend(boxed(&kind, body));
+    drop(tracks);
+    let tables: usize = traks.iter().map(|(_, table)| table.len()).sum();
+    let mut out = Vec::with_capacity(moov.len() + tables + 8);
+    write_box(&mut out, b"moov", |out| {
+        out.extend(boxed(b"mvhd", &widened(mvhd, 4, longest)?));
+        for (kind, body) in boxes(moov)? {
+            if !matches!(&kind, b"mvhd" | b"trak" | b"mvex") {
+                out.extend(boxed(&kind, body));
+            }
         }
-    }
-    out.extend(traks.concat());
-    Some(boxed(b"moov", &out))
+        for (trak, stbl) in traks {
+            write_box(out, b"trak", |out| {
+                edit_into(out, &trak, &[b"mdia", b"minf", b"stbl"], &mut |out, _| out.extend_from_slice(&stbl))
+            })?;
+        }
+        Some(())
+    })?;
+    Some(out)
 }
 
 /// An stbl body for `samples` under the sample descriptions `stsd`, one chunk per run of samples
@@ -978,18 +989,42 @@ fn named(trak: &[u8], name: &str) -> Option<Vec<u8>> {
 /// and a visual sample entry its 78 bytes of fields, ahead of the boxes inside.
 fn edit(data: &[u8], path: &[&[u8; 4]], f: &mut dyn FnMut(&[u8]) -> Vec<u8>) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    for (kind, body) in boxes(data)? {
-        let body = match path {
-            [only] if **only == kind => f(body),
-            [first, rest @ ..] if **first == kind => {
-                let skip = header(&kind);
-                [body.get(..skip)?, &edit(&body[skip..], rest, f)?].concat()
-            }
-            _ => body.to_vec(),
-        };
-        out.extend(boxed(&kind, &body));
-    }
+    edit_into(&mut out, data, path, &mut |out, body| out.extend(f(body)))?;
     Some(out)
+}
+
+// Fill sizes after the edit so nested boxes need no intermediate copies.
+fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], put: impl FnOnce(&mut Vec<u8>) -> Option<()>) -> Option<()> {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(kind);
+    put(out)?;
+    let size = u32::try_from(out.len() - start).ok()?;
+    out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    Some(())
+}
+
+fn edit_into(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    path: &[&[u8; 4]],
+    f: &mut impl FnMut(&mut Vec<u8>, &[u8]),
+) -> Option<()> {
+    for (kind, body) in boxes(data)? {
+        write_box(out, &kind, |out| {
+            match path {
+                [only] if **only == kind => f(out, body),
+                [first, rest @ ..] if **first == kind => {
+                    let skip = header(&kind);
+                    out.extend_from_slice(body.get(..skip)?);
+                    edit_into(out, &body[skip..], rest, f)?;
+                }
+                _ => out.extend_from_slice(body),
+            }
+            Some(())
+        })?;
+    }
+    Some(())
 }
 
 fn header(kind: &[u8; 4]) -> usize {
@@ -1129,6 +1164,26 @@ mod tests {
         let mut trailing = boxed(b"mdia", &both);
         trailing.push(0);
         assert_eq!(child(&trailing, path), None);
+    }
+
+    #[test]
+    fn nested_edits_patch_every_size_without_touching_siblings() {
+        let entry = |v: &[u8]| boxed(b"hvc1", &[&[7; 78][..], &boxed(b"hvcC", v), &boxed(b"skip", b"v")].concat());
+        let pair = |a: &[u8], b: &[u8]| {
+            boxed(b"stsd", &[&[0, 0, 0, 0, 0, 0, 0, 2][..], &entry(a), &entry(b)].concat())
+        };
+        let path = [b"stsd", b"hvc1", b"hvcC"];
+        let mut out = boxed(b"free", b"before");
+        let mut expected = out.clone();
+        expected.extend(pair(b"one!", b"two!"));
+        edit_into(&mut out, &pair(b"one", b"two"), &path, &mut |out, data| {
+            out.extend_from_slice(data);
+            out.push(b'!');
+        })
+        .unwrap();
+        assert_eq!(out, expected);
+        let short = boxed(b"stsd", &[&[0; 8][..], &boxed(b"hvc1", &[0; 77])].concat());
+        assert!(edit(&short, &path, &mut |_| Vec::new()).is_none());
     }
 
     #[test]
