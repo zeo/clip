@@ -155,16 +155,55 @@ pub unsafe fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Result<Vec
         return Ok(found);
     }
     let tracks = crate::save::frame_sizes(path).unwrap_or_default();
-    Ok(in_track_order(&found, &stream_frame_sizes(reader, &found)?, &tracks))
-}
-
-/// The compressed size of every frame of each stream, read in one pass without decoding.
-unsafe fn stream_frame_sizes(reader: &IMFSourceReader, streams: &[u32]) -> Result<Vec<Vec<u32>>> {
     reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-    for &stream in streams {
+    for &stream in &found {
         reader.SetStreamSelection(stream, true)?;
     }
-    let mut sizes = vec![Vec::new(); streams.len()];
+
+    // Game, desktop, voice and microphone need only a few counters. Keep
+    // full lists for wider inputs to bound work on long common prefixes.
+    const LANES: usize = 4;
+    if found.len().max(tracks.len()) <= LANES {
+        let mut seen = [StreamPrefix { candidates: &tracks, len: 0 }; LANES];
+        stream_frame_sizes(reader, &found, |lane, size| seen[lane].push(size))?;
+        return Ok(in_track_order(&found, &tracks, |lane| seen[lane].frames()));
+    }
+    let mut sizes = vec![Vec::new(); found.len()];
+    stream_frame_sizes(reader, &found, |lane, size| sizes[lane].push(size))?;
+    Ok(in_track_order(&found, &tracks, |lane| Some(&sizes[lane])))
+}
+
+// Each stream only needs the first track still matching its prefix. A mismatch
+// can only move the candidate forward: earlier tracks already differed. Use
+// the previous candidate to check the entire prefix, not just the next size.
+#[derive(Clone, Copy)]
+struct StreamPrefix<'a> {
+    candidates: &'a [Vec<u32>],
+    len: usize,
+}
+
+impl StreamPrefix<'_> {
+    // A stream can stop early, so compare just the observed prefix with
+    // whole tracks when assigning the first unused match.
+    fn frames(&self) -> Option<&[u32]> {
+        self.candidates.first()?.get(..self.len)
+    }
+
+    fn push(&mut self, size: u32) {
+        let Some((track, rest)) = self.candidates.split_first() else { return };
+        if track.get(self.len) != Some(&size) {
+            let prefix = &track[..self.len];
+            self.candidates = rest
+                .iter()
+                .position(|next| next.get(self.len) == Some(&size) && next.starts_with(prefix))
+                .map_or(&[][..], |at| &rest[at..]);
+        }
+        self.len += 1;
+    }
+}
+
+/// Read all selected streams, even unmatched ones, to keep reader errors visible.
+unsafe fn stream_frame_sizes(reader: &IMFSourceReader, streams: &[u32], mut put: impl FnMut(usize, u32)) -> Result<()> {
     let mut ended = 0;
     while ended < streams.len() {
         let (mut index, mut flags, mut sample) = (0, 0, None);
@@ -181,24 +220,24 @@ unsafe fn stream_frame_sizes(reader: &IMFSourceReader, streams: &[u32]) -> Resul
         }
         let Some(lane) = streams.iter().position(|&stream| stream == index) else { continue };
         if let Some(sample) = sample {
-            sizes[lane].push(sample.GetTotalLength()?);
+            put(lane, sample.GetTotalLength()?);
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             ended += 1;
         }
     }
-    Ok(sizes)
+    Ok(())
 }
 
 /// The streams reordered so the nth is the one whose frames match the file's nth audio track.
 /// Streams that match no track fill the places left, and tracks with the same frames are
 /// interchangeable.
-fn in_track_order(streams: &[u32], seen: &[Vec<u32>], tracks: &[Vec<u32>]) -> Vec<u32> {
+fn in_track_order<'a>(streams: &[u32], tracks: &[Vec<u32>], seen: impl Fn(usize) -> Option<&'a [u32]>) -> Vec<u32> {
     let mut taken = vec![false; tracks.len().max(streams.len())];
-    let matched: Vec<Option<usize>> = seen
-        .iter()
-        .map(|frames| {
-            let track = (0..tracks.len()).find(|&track| !taken[track] && tracks[track] == *frames)?;
+    let matched: Vec<Option<usize>> = (0..streams.len())
+        .map(|lane| {
+            let frames = seen(lane)?;
+            let track = (0..tracks.len()).find(|&track| !taken[track] && tracks[track] == frames)?;
             taken[track] = true;
             Some(track)
         })
@@ -831,13 +870,34 @@ fn trim_video(
 mod tests {
     use super::*;
 
+    fn order(streams: &[u32], frames: &[Vec<u32>], tracks: &[Vec<u32>]) -> Vec<u32> {
+        let mut seen = vec![StreamPrefix { candidates: tracks, len: 0 }; streams.len()];
+        for (prefix, sizes) in seen.iter_mut().zip(frames) {
+            for &size in sizes {
+                prefix.push(size);
+            }
+        }
+        in_track_order(streams, tracks, |lane| seen[lane].frames())
+    }
+
     #[test]
     fn streams_go_back_to_their_tracks_by_frame_sizes() {
         let tracks = [vec![9, 8, 7], vec![6, 6, 6], vec![5, 4, 3]];
         let seen = [tracks[2].clone(), tracks[1].clone(), tracks[0].clone()];
-        assert_eq!(in_track_order(&[1, 2, 3], &seen, &tracks), [3, 2, 1]);
-        assert_eq!(in_track_order(&[1, 2], &[vec![1], vec![2]], &[]), [1, 2]);
-        assert_eq!(in_track_order(&[4, 5], &[vec![1], tracks[0].clone()], &tracks), [5, 4]);
+        assert_eq!(order(&[1, 2, 3], &seen, &tracks), [3, 2, 1]);
+        assert_eq!(order(&[1, 2], &[vec![1], vec![2]], &[]), [1, 2]);
+        assert_eq!(order(&[4, 5], &[vec![1], tracks[0].clone()], &tracks), [5, 4]);
+    }
+
+    #[test]
+    fn streams_match_entire_prefixes_and_claim_duplicate_tracks_in_order() {
+        let tracks = [vec![6, 6, 3], vec![7, 6, 4], vec![6, 6, 4], vec![6, 6, 4]];
+        let seen = [tracks[2].clone(), tracks[2].clone(), vec![6, 6, 2], tracks[0].clone()];
+        assert_eq!(order(&[1, 2, 3, 4], &seen, &tracks), [4, 3, 1, 2]);
+
+        let tracks = [vec![6, 6, 3], vec![6, 6], vec![]];
+        let seen = [vec![], vec![6, 6], vec![6, 6, 3]];
+        assert_eq!(order(&[1, 2, 3], &seen, &tracks), [3, 2, 1]);
     }
 
     #[test]
