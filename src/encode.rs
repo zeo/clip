@@ -513,28 +513,45 @@ pub fn parameter_sets(codec: Codec, access_unit: &[u8]) -> Vec<u8> {
 
 /// The NAL units of an Annex B access unit, without their start codes.
 pub fn nal_units(access_unit: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 2;
-    while i < access_unit.len() {
-        if access_unit[i] == 0 {
-            i += 1;
-            continue;
-        }
-        if access_unit[i] == 1 && access_unit[i - 2..i] == [0, 0] {
-            starts.push(i + 1);
-        }
-        // A nonzero byte can't be either leading zero of the next start code.
-        i += 3;
-    }
     let mut units = Vec::new();
-    for (n, &start) in starts.iter().enumerate() {
-        let mut end = starts.get(n + 1).map_or(access_unit.len(), |&next| next - 3);
-        while n + 1 < starts.len() && end > start && access_unit[end - 1] == 0 {
-            end -= 1;
+    let mut start = None;
+    let mut code = |at: usize| {
+        if let Some(from) = start.replace(at + 3) {
+            let mut end = at;
+            while end > from && access_unit[end - 1] == 0 {
+                end -= 1;
+            }
+            if from < end {
+                units.push(&access_unit[from..end]);
+            }
         }
-        if start < end {
-            units.push(&access_unit[start..end]);
+    };
+
+    // Test 16 possible starts together. Keep the two-byte overlap between blocks
+    // so a prefix crossing the boundary still has exactly one bit. Non-short-circuit
+    // comparisons let the compiler vectorize the search without platform-specific code.
+    let mut at = 0;
+    while let Some(window) = access_unit[at..].first_chunk::<18>() {
+        let mut hits = 0u16;
+        for k in 0..16 {
+            let hit = (window[k] == 0) & (window[k + 1] == 0) & (window[k + 2] == 1);
+            hits |= u16::from(hit) << k;
         }
+        // Visit the matches from low to high, clearing one bit at a time.
+        while hits != 0 {
+            code(at + hits.trailing_zeros() as usize);
+            hits &= hits - 1;
+        }
+        at += 16;
+    }
+    for (i, window) in access_unit[at..].windows(3).enumerate() {
+        if window == [0, 0, 1] {
+            code(at + i);
+        }
+    }
+    // Only zeros before a start code are padding. Keep the final unit's trailing bytes.
+    if let Some(from) = start.filter(|&from| from < access_unit.len()) {
+        units.push(&access_unit[from..]);
     }
     units
 }
@@ -566,6 +583,21 @@ mod tests {
         }
         for short in [&[][..], &[0], &[0, 0], &[0, 0, 1], &[0, 0, 0, 1]] {
             assert!(super::nal_units(short).is_empty());
+        }
+    }
+
+    #[test]
+    fn block_edges_keep_three_and_four_byte_prefixes_and_final_padding() {
+        for first in 0..32 {
+            for gap in 0..32 {
+                let mut frame = vec![0x80; first];
+                frame.extend([0, 0, 1, 0x26, 1, 0, 0, 3, 1]);
+                frame.extend(std::iter::repeat_n(0, gap));
+                frame.extend([0, 0, 0, 1, 0x40, 1, 7, 0, 0, 1, 0, 0, 1, 2, 1, 0, 0]);
+                let expected = [&[0x26, 1, 0, 0, 3, 1][..], &[0x40, 1, 7], &[2, 1, 0, 0]];
+                assert_eq!(super::nal_units(&frame), expected);
+                assert_eq!(parameter_sets(Codec::Hdr10, &frame), [0, 0, 0, 1, 0x40, 1, 7]);
+            }
         }
     }
 
