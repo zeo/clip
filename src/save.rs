@@ -830,7 +830,7 @@ pub struct Probe {
 }
 
 pub fn probe(path: &Path) -> std::io::Result<Probe> {
-    read_moov(&moov_of(path)?).ok_or_else(invalid)
+    read_moov(&load_moov(path, true)?).ok_or_else(invalid)
 }
 
 /// Every audio track's frame sizes in track order, which tell its stream apart in a demuxer that
@@ -840,13 +840,106 @@ pub fn frame_sizes(path: &Path) -> std::io::Result<Vec<Vec<u32>>> {
 }
 
 fn moov_of(path: &Path) -> std::io::Result<Vec<u8>> {
+    load_moov(path, false)
+}
+
+fn load_moov(path: &Path, fields_only: bool) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let (at, size) = moov(&mut file, len)?;
-    let mut data = vec![0; size as usize];
     file.seek(SeekFrom::Start(at))?;
+    // A single read is cheaper than extra seeks on ordinary short clips.
+    if fields_only && size >= 256 * 1024 {
+        if let Some(data) = skim_moov(&mut file, size) {
+            // Seeking over the last table alone wouldn't notice a shrink.
+            if file.metadata().is_ok_and(|meta| meta.len() >= at + size) {
+                return Ok(data);
+            }
+        }
+        file.seek(SeekFrom::Start(at))?;
+    }
+    let mut data = vec![0; size as usize];
     file.read_exact(&mut data)?;
     Ok(data)
+}
+
+// Long recordings have large sample tables. The library only needs the movie
+// duration, handler names, frame rate and HDR tags. Keep these boxes in order for
+// read_moov, checking sibling sizes as we go. Fall back on unusual structures.
+fn skim_moov(file: &mut (impl Read + Seek), size: u64) -> Option<Vec<u8>> {
+    let mut reader = std::io::BufReader::with_capacity(4096, file);
+    let mut out = Vec::with_capacity(2048);
+    // Bound discontiguous reads as well as the metadata we retain.
+    let mut jumps = 16;
+    skim_boxes(&mut reader, size, 0, &mut out, &mut jumps)?;
+    Some(out)
+}
+
+fn skim_boxes(
+    reader: &mut std::io::BufReader<impl Read + Seek>,
+    mut left: u64,
+    level: usize,
+    out: &mut Vec<u8>,
+    jumps: &mut usize,
+) -> Option<()> {
+    const PATH: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+    const LIMIT: usize = 64 * 1024;
+    let mut video = None;
+    while left != 0 {
+        if left < 8 || out.len() + 8 > LIMIT {
+            return None;
+        }
+        let mut head = [0; 8];
+        reader.read_exact(&mut head).ok()?;
+        let kind: &[u8; 4] = head[4..].try_into().ok()?;
+        let (size, header) = match u32::from_be_bytes(head[..4].try_into().ok()?) {
+            0 => (left, 8),
+            1 if left >= 16 => {
+                let mut wide = [0; 8];
+                reader.read_exact(&mut wide).ok()?;
+                (u64::from_be_bytes(wide), 16)
+            }
+            n => (u64::from(n), 8),
+        };
+        left = left.checked_sub(size)?;
+        let body = size.checked_sub(header)?;
+        let start = out.len();
+        out.extend_from_slice(&head);
+        if PATH.get(level) == Some(&kind) && !(level == 3 && video == Some(false)) {
+            skim_boxes(reader, body, level + 1, out, jumps)?;
+        } else {
+            let keep = match (level, kind) {
+                (1, b"mvhd") => body.min(32),
+                (3, b"mdhd") => body.min(24),
+                (3, b"hdlr") | (5, b"stsd") => body,
+                (5, b"stts") => body.min(16),
+                _ => 0,
+            };
+            if keep != 0 {
+                let end = (start + 8).checked_add(usize::try_from(keep).ok()?)?;
+                if end > LIMIT {
+                    return None;
+                }
+                out.resize(end, 0);
+                reader.read_exact(&mut out[start + 8..]).ok()?;
+            }
+            // Once the first handler identifies a non-video track, the whole
+            // minf can be skipped. Its sample tables cannot affect these fields.
+            if level == 3 && kind == b"hdlr" && video.is_none() {
+                video = Some(out[start + 8..].get(8..12) == Some(b"vide"));
+            }
+            let skip = body - keep;
+            if skip > reader.buffer().len() as u64 {
+                *jumps = jumps.checked_sub(1)?;
+            }
+            if skip > 0 {
+                reader.seek_relative(i64::try_from(skip).ok()?).ok()?;
+            }
+        }
+        let written = out.len() - start;
+        out[start..start + 4].copy_from_slice(&(written as u32).to_be_bytes());
+    }
+    Some(())
 }
 
 fn read_frame_sizes(data: &[u8]) -> Option<Vec<Vec<u32>>> {
@@ -1274,6 +1367,45 @@ mod tests {
         let mastering = probe.mastering.unwrap();
         assert!((mastering.max - PANEL.max).abs() < 0.01 && (mastering.average - PANEL.average).abs() < 0.5);
         assert!((mastering.primaries[1][0] - PANEL.primaries[1][0]).abs() < 0.0001);
+    }
+
+    #[test]
+    fn large_probes_skip_sample_tables_without_losing_metadata_or_reordering_handlers() {
+        let be = |v: u32| v.to_be_bytes();
+        let hdlr = |kind: &[u8; 4]| boxed(b"hdlr", &[&[0; 8][..], kind, &[0; 12], b"mic\0extra"].concat());
+        let entry = boxed(b"hev1", &[&[0; 78][..], &mdcv(PANEL), &clli(PANEL)].concat());
+        let stsd = boxed(b"stsd", &[&[0; 8][..], &entry].concat());
+        let stts = boxed(b"stts", &[&[0; 12][..], &be(1500), &vec![1; 128 * 1024]].concat());
+        let sizes = boxed(b"stsz", &vec![2; 256 * 1024]);
+        let table = boxed(b"stbl", &[stts, sizes, stsd].concat());
+        let mdhd = boxed(b"mdhd", &[&[0; 12][..], &be(90_000)].concat());
+        let media = boxed(b"mdia", &[mdhd, boxed(b"minf", &table), hdlr(b"vide")].concat());
+        let video = boxed(b"trak", &media);
+        let audio = boxed(b"trak", &boxed(b"mdia", &[hdlr(b"soun"), hdlr(b"vide"), boxed(b"minf", &table)].concat()));
+        let mut mvhd = [0; 20];
+        mvhd[0] = 1;
+        let movie = boxed(b"mvhd", &[&mvhd[..], &be(1000), &5500u64.to_be_bytes()].concat());
+        let data = boxed(b"moov", &[movie, video, audio].concat());
+        let small = skim_moov(&mut std::io::Cursor::new(&data), data.len() as u64).unwrap();
+        assert!(small.len() < 1024);
+        for bytes in [&data, &small] {
+            let probe = read_moov(bytes).unwrap();
+            assert_eq!(probe.seconds, 5.5);
+            assert_eq!(probe.fps, 60.0);
+            assert_eq!(probe.tracks, ["mic"]);
+            assert!((probe.mastering.unwrap().max - PANEL.max).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn skimming_preserves_an_empty_first_match_and_falls_back_on_unusual_boxes() {
+        let skim = |data: &[u8]| skim_moov(&mut std::io::Cursor::new(data), data.len() as u64);
+        let duplicate = boxed(b"moov", &[boxed(b"mvhd", &[]), boxed(b"mvhd", &[0; 32])].concat());
+        assert!(read_moov(&skim(&duplicate).unwrap()).is_none());
+        let bad = boxed(b"moov", &[&boxed(b"mvhd", &[0; 32])[..], &[0]].concat());
+        assert!(skim(&bad).is_none());
+        let crowded = boxed(b"moov", &boxed(b"free", &[0; 8192]).repeat(20));
+        assert!(skim(&crowded).is_none());
     }
 
     #[test]
