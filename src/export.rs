@@ -106,10 +106,20 @@ fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8
             let (lo, hi) = (start.max(from), end.min(to));
             if lo < hi {
                 let dest = out + (lo - from)..out + (hi - from);
-                if kept.len() < dest.end {
-                    kept.resize(dest.end, 0);
+                // The video already fixed the cut length. Limit the last growth
+                // without reserving the whole track before it has decoded.
+                if dest.end > kept.capacity() && kept.capacity() > length / 2 {
+                    kept.reserve_exact(length - kept.len());
                 }
-                kept[dest].copy_from_slice(&data[lo - start..hi - start]);
+                let part = &data[lo - start..hi - start];
+                if kept.len() == dest.start {
+                    kept.extend_from_slice(part);
+                } else {
+                    if kept.len() < dest.end {
+                        kept.resize(dest.end, 0);
+                    }
+                    kept[dest].copy_from_slice(part);
+                }
             }
         }
     })?;
@@ -299,7 +309,9 @@ pub fn trim(
         })?;
         let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
         for &i in tracks {
-            all[i].1.resize(length, 0);
+            let pcm = &mut all[i].1;
+            pcm.reserve_exact(length - pcm.len());
+            pcm.resize(length, 0);
         }
     }
     let chosen: Vec<_> = tracks.iter().map(|&i| &all[i]).collect();
@@ -730,6 +742,31 @@ mod tests {
         append_span(&mut lane, &pcm, (frame(5), frame(2)));
         append_span(&mut lane, &pcm, (0, 0));
         assert_eq!(lane, [[0; BLOCK], [0; BLOCK], [2; BLOCK], [0; BLOCK], [0; BLOCK]].concat());
+    }
+
+    #[test]
+    fn cut_audio_avoids_doubling_past_the_end() {
+        let span = SECOND / 10;
+        let kept = kept_samples(&[(0, 9 * span)], |put| {
+            let packet = vec![42; pcm_bytes(span)];
+            for i in 0..9 {
+                put(i * span, &packet);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kept.len(), pcm_bytes(9 * span));
+        assert!(kept.iter().all(|&b| b == 42));
+        assert!(kept.capacity() < 10 * pcm_bytes(span));
+
+        // Don't preallocate an entire long cut for a short or failed decode.
+        let short = kept_samples(&[(0, 60 * SECOND)], |put| {
+            put(0, &[7; 1024]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(short.len(), 1024);
+        assert!(short.capacity() < pcm_bytes(SECOND));
     }
 
     #[test]
