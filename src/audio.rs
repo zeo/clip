@@ -539,8 +539,18 @@ impl Channel {
         });
         let lost = self.feeds.len() < before;
         let target = (clock.now() - LAG) * RATE as i64 / SECOND;
-        let mut timelines: Vec<&mut Timeline> = self.feeds.iter_mut().map(|feed| &mut feed.timeline).collect();
-        let packets = mix(&mut timelines, &mut self.position, target, self.gain, |pts, pcm| self.aac.encode(pts, pcm))
+        // Most lanes have at most two feeds. Keep their references on the stack.
+        let mut many;
+        let timelines: &mut [&mut Timeline] = match self.feeds.as_mut_slice() {
+            [] => &mut [],
+            [one] => &mut [&mut one.timeline],
+            [a, b] => &mut [&mut a.timeline, &mut b.timeline],
+            feeds => {
+                many = feeds.iter_mut().map(|feed| &mut feed.timeline).collect::<Vec<_>>();
+                &mut many
+            }
+        };
+        let packets = mix(timelines, &mut self.position, target, self.gain, |pts, pcm| self.aac.encode(pts, pcm))
             .transpose()?
             .unwrap_or_default();
         Ok((packets, lost))
@@ -856,22 +866,46 @@ fn mix<T>(
     let length = (end - *position) as usize * BLOCK;
     let pts = *position * SECOND / RATE as i64;
     *position = end;
-    // The usual game and others lanes each have one feed at 100%. Borrow its
-    // already aligned PCM; dropping the drain keeps the allocation for the next poll.
+    // Mix a muted lane or a pair at 100% in one input, leaving any queued tail untouched.
+    // Two samples can saturate immediately. More feeds have to add up before clamping.
+    const SILENCE: &[u8] = &[0; 1024 * BLOCK]; // enough for a missed 10 ms poll
     match timelines {
+        [] if length <= SILENCE.len() => return Some(consume(pts, &SILENCE[..length])),
         [] => return Some(consume(pts, &vec![0; length])),
         [one] if gain == 100 => return Some(consume(pts, one.pending.drain(..length).as_slice())),
+        [others @ .., last] if gain == 0 => {
+            for other in others {
+                other.pending.drain(..length);
+            }
+            last.pending[..length].fill(0);
+            return Some(consume(pts, last.pending.drain(..length).as_slice()));
+        }
+        [a, b] if gain == 100 => {
+            let input = a.pending.drain(..length);
+            let pcm = b.pending[..length].as_chunks_mut::<2>().0;
+            for (sample, &add) in pcm.iter_mut().zip(input.as_slice().as_chunks::<2>().0) {
+                *sample = i16::from_le_bytes(*sample).saturating_add(i16::from_le_bytes(add)).to_le_bytes();
+            }
+            return Some(consume(pts, b.pending.drain(..length).as_slice()));
+        }
         _ => {}
     }
-    let mut sum = vec![0i32; length / 2];
-    for timeline in timelines.iter_mut() {
+    let (first, rest) = timelines.split_first_mut().expect("empty lanes returned silence");
+    let mut sum: Vec<_> = {
+        let input = first.pending.drain(..length);
+        input.as_slice().as_chunks::<2>().0.iter().map(|&sample| i16::from_le_bytes(sample) as i32).collect()
+    };
+    for timeline in rest {
         for (total, sample) in sum.iter_mut().zip(timeline.pending.drain(..length).as_slice().as_chunks::<2>().0) {
             *total += i16::from_le_bytes(*sample) as i32;
         }
     }
     let pcm: Vec<u8> = sum
         .into_iter()
-        .flat_map(|total| ((total * gain as i32 / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes())
+        .flat_map(|total| {
+            let value = if gain == 100 { total } else { total * gain as i32 / 100 };
+            (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()
+        })
         .collect();
     Some(consume(pts, &pcm))
 }
@@ -1142,6 +1176,36 @@ mod tests {
     }
 
     #[test]
+    fn muting_and_mixing_reuse_only_the_consumed_samples() {
+        for (gain, value) in [(0, 0), (100, i16::MAX)] {
+            let (mut a, mut b) = (Timeline::at(0), Timeline::at(0));
+            let mut position = 0;
+            a.push(0, &tone(10, 20_000));
+            b.push(0, &tone(20, 19_997));
+            let buffer = b.pending.as_ptr();
+            let result = mix(&mut [&mut a, &mut b], &mut position, 0, gain, |_, pcm| {
+                assert_eq!(pcm.as_ptr(), buffer);
+                assert_eq!(pcm, tone(10, value));
+                Err::<(), _>("encoder failed")
+            });
+            assert_eq!(result, Some(Err("encoder failed")));
+            assert!(a.pending.is_empty());
+            assert_eq!(b.pending, tone(10, 19_997));
+            assert_eq!(mixed(&mut [&mut b], &mut position, 0), (10 * MS, vec![19_997; values(10)]));
+        }
+    }
+
+    #[test]
+    fn three_feeds_only_clip_after_the_last_sample() {
+        let (mut a, mut b, mut c) = (Timeline::at(0), Timeline::at(0), Timeline::at(0));
+        a.push(0, &tone(10, 25_000));
+        b.push(0, &tone(10, 25_000));
+        c.push(0, &tone(10, -20_000));
+        let (_, pcm) = mixed(&mut [&mut a, &mut b, &mut c], &mut 0, 0);
+        assert_eq!(pcm, vec![30_000; values(10)]);
+    }
+
+    #[test]
     fn switching_to_one_feed_keeps_the_unmixed_tail_in_sync() {
         let (mut a, mut b) = (Timeline::at(0), Timeline::at(0));
         let mut position = 0;
@@ -1154,9 +1218,12 @@ mod tests {
 
     #[test]
     fn a_lane_with_no_feeds_records_silence() {
-        let (pts, pcm) = mixed(&mut [], &mut 0, 10);
-        assert_eq!((pts, pcm.len()), (0, values(10)));
-        assert!(pcm.iter().all(|&s| s == 0));
+        let mut position = 0;
+        for (start, end) in [(0, 10), (10, 30), (30, 101)] {
+            let (pts, pcm) = mixed(&mut [], &mut position, end);
+            assert_eq!(pts, start * MS);
+            assert_eq!(pcm, vec![0; values(end - start)]);
+        }
     }
 
     fn processes(list: &[(u32, u32, &str)]) -> Processes {
