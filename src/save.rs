@@ -733,66 +733,62 @@ fn plain(moov: &[u8], moofs: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
 /// An stbl body for `samples` under the sample descriptions `stsd`, one chunk per run of samples
 /// that sit back to back in the file.
 fn table(stsd: &[u8], samples: &[Sample]) -> Vec<u8> {
-    let full = |kind: &[u8; 4], version: u8, rows: &[Vec<u32>]| {
-        let count = (rows.len() as u32).to_be_bytes();
-        let rows: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_be_bytes()).collect();
-        boxed(kind, &[&[version, 0, 0, 0][..], &count, &rows].concat())
-    };
-    let runs = |values: &mut dyn Iterator<Item = u32>| {
-        let mut rows: Vec<Vec<u32>> = Vec::new();
-        for value in values {
-            match rows.last_mut() {
-                Some(row) if row[1] == value => row[0] += 1,
-                _ => rows.push(vec![1, value]),
-            }
+    // Emit fixed-width rows straight into the sample table. The number of
+    // runs or chunks isn't known until the iterator reaches the last sample.
+    fn rows<const N: usize>(out: &mut Vec<u8>, kind: &[u8; 4], version: u8, entries: impl Iterator<Item = [u32; N]>) {
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&[version, 0, 0, 0]);
+        out.extend_from_slice(&[0; 4]);
+        let mut count = 0u32;
+        for row in entries {
+            out.extend_from_slice(row.map(u32::to_be_bytes).as_flattened());
+            count += 1;
         }
-        rows
-    };
-    let mut chunks: Vec<(u64, u64, u32)> = Vec::new();
-    for s in samples {
-        match chunks.last_mut() {
-            Some((_, end, count)) if *end == s.offset => {
-                *end += s.size as u64;
-                *count += 1;
-            }
-            _ => chunks.push((s.offset, s.offset + s.size as u64, 1)),
-        }
+        let size = (out.len() - start) as u32;
+        out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+        out[start + 12..start + 16].copy_from_slice(&count.to_be_bytes());
     }
-    let mut stsc: Vec<Vec<u32>> = Vec::new();
-    for (i, &(_, _, count)) in chunks.iter().enumerate() {
-        if stsc.last().is_none_or(|row| row[1] != count) {
-            stsc.push(vec![i as u32 + 1, count, 1]);
-        }
-    }
-    let count = (samples.len() as u32).to_be_bytes();
-    let same = samples.first().map(|s| s.size).filter(|&size| samples.iter().all(|s| s.size == size));
-    let stsz: Vec<u8> = match same {
-        Some(size) => [[0; 4], size.to_be_bytes(), count].concat(),
-        None => [[0; 4], [0; 4], count]
-            .into_iter()
-            .flatten()
-            .chain(samples.iter().flat_map(|s| s.size.to_be_bytes()))
-            .collect(),
-    };
-    let wide = chunks.last().is_some_and(|&(at, _, _)| at > u32::MAX as u64);
-    let offsets: Vec<u8> = match wide {
-        true => chunks.iter().flat_map(|&(at, _, _)| at.to_be_bytes()).collect(),
-        false => chunks.iter().flat_map(|&(at, _, _)| (at as u32).to_be_bytes()).collect(),
-    };
-    let mut stbl = [boxed(b"stsd", stsd), full(b"stts", 0, &runs(&mut samples.iter().map(|s| s.duration)))].concat();
+
+    let mut stbl = boxed(b"stsd", stsd);
+    let ticks = samples.chunk_by(|a, b| a.duration == b.duration);
+    rows(&mut stbl, b"stts", 0, ticks.map(|run| [run.len() as u32, run[0].duration]));
     if samples.iter().any(|s| s.composition != 0) {
         // version 1 reads the offsets as signed, as a fragment's version 1 trun holds them
-        stbl.extend(full(b"ctts", 1, &runs(&mut samples.iter().map(|s| s.composition))));
+        let offsets = samples.chunk_by(|a, b| a.composition == b.composition);
+        rows(&mut stbl, b"ctts", 1, offsets.map(|run| [run.len() as u32, run[0].composition]));
     }
     if samples.iter().any(|s| !s.sync) {
-        let synced: Vec<Vec<u32>> =
-            (samples.iter().enumerate()).filter(|(_, s)| s.sync).map(|(i, _)| vec![i as u32 + 1]).collect();
-        stbl.extend(full(b"stss", 0, &synced));
+        let synced = samples.iter().enumerate().filter(|(_, s)| s.sync).map(|(i, _)| [i as u32 + 1]);
+        rows(&mut stbl, b"stss", 0, synced);
     }
-    stbl.extend(boxed(b"stsz", &stsz));
-    stbl.extend(full(b"stsc", 0, &stsc));
-    let chunk_count = (chunks.len() as u32).to_be_bytes();
-    stbl.extend(boxed(if wide { b"co64" } else { b"stco" }, &[&[0; 4][..], &chunk_count, &offsets].concat()));
+
+    let same = samples.first().map(|s| s.size).filter(|&size| samples.iter().all(|s| s.size == size));
+    let sizes = if same.is_some() { 0 } else { samples.len() * 4 };
+    stbl.extend_from_slice(&(20 + sizes as u32).to_be_bytes());
+    stbl.extend_from_slice(b"stsz");
+    stbl.extend_from_slice(&[0; 4]);
+    stbl.extend_from_slice(&same.unwrap_or(0).to_be_bytes());
+    stbl.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    if same.is_none() {
+        for sample in samples {
+            stbl.extend_from_slice(&sample.size.to_be_bytes());
+        }
+    }
+
+    let chunks = || samples.chunk_by(|a, b| a.offset + a.size as u64 == b.offset);
+    let mut previous = None;
+    let changes = chunks().enumerate().filter_map(|(i, chunk)| {
+        let count = chunk.len() as u32;
+        (previous.replace(count) != Some(count)).then_some([i as u32 + 1, count, 1])
+    });
+    rows(&mut stbl, b"stsc", 0, changes);
+    if chunks().next_back().is_some_and(|last| last[0].offset > u32::MAX as u64) {
+        rows(&mut stbl, b"co64", 0, chunks().map(|c| [(c[0].offset >> 32) as u32, c[0].offset as u32]));
+    } else {
+        rows(&mut stbl, b"stco", 0, chunks().map(|c| [c[0].offset as u32]));
+    }
     stbl
 }
 
@@ -1180,6 +1176,38 @@ mod tests {
         let mastering = probe.mastering.unwrap();
         assert!((mastering.max - PANEL.max).abs() < 0.01 && (mastering.average - PANEL.average).abs() < 0.5);
         assert!((mastering.primaries[1][0] - PANEL.primaries[1][0]).abs() < 0.0001);
+    }
+
+    #[test]
+    fn sample_table_keeps_signed_offsets_and_wide_chunk_runs() {
+        let start = u32::MAX as u64 - 4;
+        let sample = |delta, duration, offset: i32, sync| Sample {
+            offset: start + delta,
+            size: 2,
+            duration,
+            composition: offset as u32,
+            sync,
+        };
+        let samples = [
+            sample(0, 3, -1, false),
+            sample(2, 3, -1, true),
+            sample(6, 2, 0, true),
+            sample(8, 2, 5, false),
+            sample(14, 3, 5, false),
+        ];
+        let stbl = table(b"desc", &samples);
+        let words = |kind: &[u8; 4]| -> Vec<u32> {
+            child(&stbl, &[kind]).unwrap()[4..].as_chunks::<4>().0.iter().map(|&w| u32::from_be_bytes(w)).collect()
+        };
+        assert_eq!(child(&stbl, &[b"stsd"]).unwrap(), b"desc");
+        assert_eq!(words(b"stts"), [3, 2, 3, 2, 2, 1, 3]);
+        assert_eq!(child(&stbl, &[b"ctts"]).unwrap()[0], 1);
+        assert_eq!(words(b"ctts"), [3, 2, u32::MAX, 1, 0, 2, 5]);
+        assert_eq!(words(b"stss"), [2, 2, 3]);
+        assert_eq!(words(b"stsz"), [2, 5]);
+        assert_eq!(words(b"stsc"), [2, 1, 2, 1, 3, 1, 1]);
+        assert_eq!(words(b"co64"), [3, 0, u32::MAX - 4, 1, 1, 1, 9]);
+        assert!(child(&stbl, &[b"stco"]).is_none());
     }
 
     #[test]
