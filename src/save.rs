@@ -282,14 +282,64 @@ struct Track {
     /// media time of the next sample
     decoded: u64,
     /// the newest sample, written once the next one tells its duration
-    held: Option<Pending>,
+    held: Option<Pending<Vec<u8>>>,
 }
 
-struct Pending {
+struct Pending<T> {
     pts: i64,
     duration: i64,
     key: bool,
-    data: Vec<u8>,
+    data: T,
+}
+
+impl<T> Pending<T> {
+    fn map<U>(self, convert: impl FnOnce(T) -> U) -> Pending<U> {
+        Pending { pts: self.pts, duration: self.duration, key: self.key, data: convert(self.data) }
+    }
+}
+
+type Run<'a> = Vec<(Pending<Payload<'a>>, u32)>;
+
+/// Only the last sample of a track outlives a write. The others borrow the encoder's
+/// packets until their bytes can go straight into the fragment.
+enum Payload<'a> {
+    Held(Vec<u8>),
+    Audio(&'a [u8]),
+    Video(Vec<&'a [u8]>),
+}
+
+impl Payload<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Held(bytes) => bytes.len(),
+            Self::Audio(bytes) => bytes.len(),
+            Self::Video(units) => units.iter().map(|unit| 4 + unit.len()).sum(),
+        }
+    }
+
+    fn append(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Held(bytes) => out.extend_from_slice(bytes),
+            Self::Audio(bytes) => out.extend_from_slice(bytes),
+            Self::Video(units) => {
+                for unit in units {
+                    out.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+                    out.extend_from_slice(unit);
+                }
+            }
+        }
+    }
+
+    fn keep(self) -> Vec<u8> {
+        match self {
+            Self::Held(bytes) => bytes,
+            data => {
+                let mut bytes = Vec::with_capacity(data.len());
+                data.append(&mut bytes);
+                bytes
+            }
+        }
+    }
 }
 
 impl Fragments {
@@ -327,20 +377,30 @@ impl Fragments {
 
     fn write(&mut self, packets: &[Arc<Packet>], audio: &[Vec<Arc<Packet>>], base: i64) -> std::io::Result<()> {
         let fresh = std::iter::once(packets).chain(audio.iter().map(Vec::as_slice));
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(self.tracks.len());
         for (n, (track, packets)) in self.tracks.iter_mut().zip(fresh).enumerate() {
             let mut run = Vec::new();
+            let mut held = track.held.take().map(|sample| sample.map(Payload::Held));
             for p in packets.iter().filter(|p| p.pts >= base) {
                 let data = match n {
-                    0 => length_prefixed(&p.data),
-                    _ => p.data.clone(),
+                    0 => {
+                        // Parameter sets stay in the sample entry's hvcC alone.
+                        let mut units = nal_units(&p.data);
+                        units.retain(|unit| !is_hevc_parameter_set(unit));
+                        Payload::Video(units)
+                    }
+                    _ => Payload::Audio(&p.data),
                 };
                 let next = Pending { pts: p.pts - base, duration: p.duration, key: p.key, data };
-                if let Some(done) = track.held.replace(next) {
+                if let Some(done) = held.replace(next) {
+                    if run.is_empty() {
+                        run.reserve_exact(packets.len());
+                    }
                     let duration = track.at(p.pts - base).saturating_sub(track.at(done.pts));
                     run.push((done, duration as u32));
                 }
             }
+            track.held = held.map(|sample| sample.map(Payload::keep));
             runs.push(run);
         }
         self.fragment(runs)
@@ -350,7 +410,7 @@ impl Fragments {
     fn flush(&mut self) -> std::io::Result<()> {
         let runs: Vec<Vec<_>> = (self.tracks.iter_mut())
             .map(|track| {
-                let done = track.held.take()?;
+                let done = track.held.take()?.map(Payload::Held);
                 let duration = track.at(done.pts + done.duration) - track.at(done.pts);
                 Some((done, duration as u32))
             })
@@ -360,43 +420,13 @@ impl Fragments {
         self.file.sync_data()
     }
 
-    fn fragment(&mut self, runs: Vec<Vec<(Pending, u32)>>) -> std::io::Result<()> {
+    fn fragment(&mut self, runs: Vec<Run<'_>>) -> std::io::Result<()> {
         if runs.iter().all(Vec::is_empty) {
             return Ok(());
         }
         self.sequence += 1;
-        let full = |kind: &[u8; 4], head: [u8; 4], body: &[u8]| boxed(kind, &[&head[..], body].concat());
-        let moof = |data: u64| {
-            let mut at = data;
-            let mut trafs = Vec::new();
-            for (track, run) in self.tracks.iter().zip(&runs).filter(|(_, run)| !run.is_empty()) {
-                // an absolute base offset and every sample's duration, size and flags
-                let tfhd = full(b"tfhd", [0, 0, 0, 1], &[&track.id.to_be_bytes()[..], &at.to_be_bytes()].concat());
-                let tfdt = full(b"tfdt", [1, 0, 0, 0], &track.decoded.to_be_bytes());
-                let mut trun = (run.len() as u32).to_be_bytes().to_vec();
-                for (sample, duration) in run {
-                    // a keyframe depends on nothing, any other frame is no sync sample
-                    let flags: u32 = if sample.key { 0x0200_0000 } else { 0x0101_0000 };
-                    trun.extend([*duration, sample.data.len() as u32, flags].iter().flat_map(|v| v.to_be_bytes()));
-                    at += sample.data.len() as u64;
-                }
-                trafs.push(boxed(b"traf", &[tfhd, tfdt, full(b"trun", [0, 0, 7, 0], &trun)].concat()));
-            }
-            boxed(b"moof", &[full(b"mfhd", [0; 4], &self.sequence.to_be_bytes()), trafs.concat()].concat())
-        };
         let start = self.file.seek(SeekFrom::End(0))?;
-        let size = moof(0).len() as u64;
-        // Append the mdat directly to the header. Keep one write for crash recovery without
-        // making separate full-sized copies of the media, boxed media and finished fragment.
-        let bytes = runs.iter().flatten().map(|(sample, _)| sample.data.len()).sum::<usize>();
-        let mdat = u32::try_from(bytes + 8).map_err(|_| invalid())?;
-        let mut fragment = moof(start + size + 8);
-        fragment.reserve_exact(mdat as usize);
-        fragment.extend_from_slice(&mdat.to_be_bytes());
-        fragment.extend_from_slice(b"mdat");
-        for (sample, _) in runs.iter().flatten() {
-            fragment.extend_from_slice(&sample.data);
-        }
+        let fragment = fragment_bytes(start, self.sequence, &self.tracks, &runs)?;
         self.file.write_all(&fragment)?;
         for (track, run) in self.tracks.iter_mut().zip(&runs) {
             track.decoded += run.iter().map(|&(_, duration)| duration as u64).sum::<u64>();
@@ -413,17 +443,63 @@ impl Track {
     }
 }
 
-/// An Annex B access unit as an mp4 sample: each NAL unit after its length. The parameter sets stay
-/// in the sample entry's hvcC alone, as media foundation's writer leaves them.
-fn length_prefixed(access_unit: &[u8]) -> Vec<u8> {
-    let mut units = nal_units(access_unit);
-    units.retain(|unit| !is_hevc_parameter_set(unit));
-    let mut sample = Vec::with_capacity(units.iter().map(|unit| 4 + unit.len()).sum());
-    for unit in units {
-        sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
-        sample.extend_from_slice(unit);
+/// Build both boxes in the same buffer for a single crash-recoverable write.
+fn fragment_bytes(start: u64, sequence: u32, tracks: &[Track], runs: &[Run<'_>]) -> std::io::Result<Vec<u8>> {
+    let mut fragment = Vec::new();
+    let mut offsets = Vec::with_capacity(runs.len());
+    let mut bytes = 0usize;
+    // Write the moof once. Its length determines where the media starts, so
+    // remember the absolute offset fields and fill them once the header is done.
+    write_box(&mut fragment, b"moof", |out| {
+        write_box(out, b"mfhd", |out| {
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&sequence.to_be_bytes());
+            Some(())
+        })?;
+        for (track, run) in tracks.iter().zip(runs).filter(|(_, run)| !run.is_empty()) {
+            write_box(out, b"traf", |out| {
+                write_box(out, b"tfhd", |out| {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(&track.id.to_be_bytes());
+                    offsets.push((out.len(), bytes));
+                    out.extend_from_slice(&[0; 8]);
+                    Some(())
+                })?;
+                write_box(out, b"tfdt", |out| {
+                    out.extend_from_slice(&[1, 0, 0, 0]);
+                    out.extend_from_slice(&track.decoded.to_be_bytes());
+                    Some(())
+                })?;
+                write_box(out, b"trun", |out| {
+                    out.extend_from_slice(&[0, 0, 7, 0]);
+                    out.extend_from_slice(&(run.len() as u32).to_be_bytes());
+                    for (sample, duration) in run {
+                        // A keyframe depends on nothing, any other frame is no sync sample.
+                        let flags = if sample.key { 0x0200_0000 } else { 0x0101_0000 };
+                        let size = sample.data.len();
+                        let row = [*duration, size as u32, flags];
+                        out.extend_from_slice(row.map(u32::to_be_bytes).as_flattened());
+                        bytes = bytes.checked_add(size)?;
+                    }
+                    Some(())
+                })
+            })?;
+        }
+        Some(())
+    })
+    .ok_or_else(invalid)?;
+    let mdat = u32::try_from(bytes.checked_add(8).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let data = start + fragment.len() as u64 + 8;
+    for (at, offset) in offsets {
+        fragment[at..at + 8].copy_from_slice(&(data + offset as u64).to_be_bytes());
     }
-    sample
+    fragment.reserve_exact(mdat as usize);
+    fragment.extend_from_slice(&mdat.to_be_bytes());
+    fragment.extend_from_slice(b"mdat");
+    for (sample, _) in runs.iter().flatten() {
+        sample.data.append(&mut fragment);
+    }
+    Ok(fragment)
 }
 
 /// The moov body of a plain mp4 with its samples taken out and an mvex added, ready for fragments,
@@ -1641,6 +1717,36 @@ mod tests {
         assert_eq!(super::probe(&path).unwrap().tracks, ["game"]);
         assert!(!beside(&path, NAMES).exists(), "the names go once they're in the moov");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn fragment_offsets_span_four_gib_and_skip_empty_tracks() {
+        let tracks = [6, 8, 11].map(|id| Track { id, scale: 48_000, decoded: 1 << 36, held: None });
+        let sample = |data| Pending { pts: 0, duration: 1, key: true, data };
+        let video = Payload::Video(vec![&[0x26, 1, 7], &[2, 1]]);
+        let runs = [
+            vec![(sample(Payload::Held(vec![4, 5])), 9), (sample(video), 11)],
+            Vec::new(),
+            vec![(sample(Payload::Audio(&[8, 9, 10])), 3)],
+        ];
+        let start = (1u64 << 32) - 16;
+        let fragment = fragment_bytes(start, 42, &tracks, &runs).unwrap();
+        let top = boxes(&fragment).unwrap();
+        let [(moof, header), (mdat, data)] = top[..] else { panic!("expected one moof and mdat") };
+        assert_eq!((&moof, &mdat), (b"moof", b"mdat"));
+        assert_eq!(data, [4, 5, 0, 0, 0, 3, 0x26, 1, 7, 0, 0, 0, 2, 2, 1, 8, 9, 10]);
+        let base = start + (fragment.len() - data.len()) as u64;
+        let mut offsets = Vec::new();
+        for (kind, body) in boxes(header).unwrap() {
+            if &kind == b"traf" {
+                let tfhd = child(body, &[b"tfhd"]).unwrap();
+                let id = u32::from_be_bytes(tfhd[4..8].try_into().unwrap());
+                let at = u64::from_be_bytes(tfhd[8..16].try_into().unwrap());
+                offsets.push((id, at));
+                assert_eq!(child(body, &[b"tfdt"]).unwrap()[4..], (1u64 << 36).to_be_bytes());
+            }
+        }
+        assert_eq!(offsets, [(6, base), (11, base + 15)]);
     }
 
     #[test]
