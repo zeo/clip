@@ -406,21 +406,37 @@ impl Still {
     pub fn into_bgra(self) -> Vec<u8> {
         if !self.hdr {
             let mut out = self.data;
-            out.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+            // The high byte of a little-endian BGRA word is alpha. A whole-pixel
+            // mask lets the compiler process several pixels at once.
+            for pixel in out.as_chunks_mut::<4>().0 {
+                *pixel = (u32::from_le_bytes(*pixel) | 0xff00_0000).to_le_bytes();
+            }
             return out;
         }
         // scRGB 1.0 is 80 nits
         let scale = 80.0 / self.white.max(1.0);
         let encode: Vec<u8> = (0..=4096).map(|i| (srgb(i as f32 / 4096.0) * 255.0 + 0.5) as u8).collect();
+        // Large frames repeat half-float values. Convert each possible channel
+        // once at this display white level; small frames need no extra table.
+        let pixels = self.data.len() / 8;
+        let channel = |bits| encode[((half(bits) * scale).clamp(0.0, 1.0) * 4096.0) as usize];
+        let levels = (pixels >= 65_536).then(|| (u16::MIN..=u16::MAX).map(channel).collect::<Vec<_>>());
         let level = |bytes: &[u8]| {
-            encode[((half(u16::from_le_bytes([bytes[0], bytes[1]])) * scale).clamp(0.0, 1.0) * 4096.0) as usize]
+            let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+            levels.as_ref().map_or_else(|| channel(bits), |map| map[bits as usize])
         };
-        self.data
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .flat_map(|px| [level(&px[4..6]), level(&px[2..4]), level(&px[0..2]), 255])
-            .collect()
+        // A converted pixel occupies half the source bytes. Forward order keeps
+        // unread pixels intact, and no separate BGRA frame is needed.
+        let mut data = self.data;
+        for i in 0..pixels {
+            let px = &data[i * 8..i * 8 + 8];
+            let bgra = [level(&px[4..6]), level(&px[2..4]), level(&px[0..2]), 255];
+            data[i * 4..i * 4 + 4].copy_from_slice(&bgra);
+        }
+        data.truncate(pixels * 4);
+        // Release the unused half before WIC allocates its bitmap.
+        data.shrink_to_fit();
+        data
     }
 }
 
@@ -438,7 +454,8 @@ fn half(bits: u16) -> f32 {
     sign * match exponent {
         0 => fraction * 2f32.powi(-14),
         31 => f32::INFINITY,
-        e => (1.0 + fraction) * 2f32.powi(e as i32 - 15),
+        // A normal binary16 has ten fraction bits and exponent bias 15; f32 has 23 and 127.
+        _ => f32::from_bits((u32::from(bits & 0x7fff) << 13) + (112 << 23)),
     }
 }
 
@@ -590,6 +607,57 @@ mod tests {
         assert!(g.abs_diff(188) <= 1, "half of white is sRGB 188, got {g}");
         assert_eq!(half(0xc000), -2.0);
         assert_eq!(half(0x0001), 2f32.powi(-24));
+    }
+
+    #[test]
+    fn sdr_alpha_changes_only_complete_pixels_in_place() {
+        for len in [0, 1, 3, 4, 7, 31, 32, 33, 257] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let buffer = data.as_ptr();
+            let mut expected = data.clone();
+            expected.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
+            let frame = Still { width: len / 4, height: 1, hdr: false, white: 80.0, data };
+            let pixels = frame.into_bgra();
+            assert_eq!(pixels, expected);
+            assert_eq!(pixels.as_ptr(), buffer);
+        }
+    }
+
+    #[test]
+    fn half_conversion_preserves_every_channel_pattern() {
+        for bits in u16::MIN..=u16::MAX {
+            let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+            let fraction = (bits & 0x3ff) as f32 / 1024.0;
+            let expected = sign
+                * match (bits >> 10) & 0x1f {
+                    0 => fraction * 2f32.powi(-14),
+                    31 => f32::INFINITY,
+                    e => (1.0 + fraction) * 2f32.powi(e as i32 - 15),
+                };
+            assert_eq!(half(bits).to_bits(), expected.to_bits(), "half {bits:#06x}");
+        }
+    }
+
+    #[test]
+    fn hdr_channels_match_the_direct_conversion_near_the_table_cutoff() {
+        let data: Vec<u8> =
+            (u16::MIN..=u16::MAX).flat_map(|x| [x, x.reverse_bits(), !x, 0].map(u16::to_le_bytes)).flatten().collect();
+        for (height, white) in [(255, 80.0), (256, 80.0), (256, 203.0), (256, 400.0)] {
+            let count = 256 * height as usize;
+            let mut raw = data[..count * 8].to_vec();
+            raw.extend_from_slice(&[0x1a; 7]); // As before, ignore any incomplete last pixel.
+            let frame = Still { width: 256, height, hdr: true, white, data: raw };
+            let pixels = frame.into_bgra();
+            assert_eq!(pixels.len(), count * 4);
+            let level = |bits| {
+                let v = (half(bits) * (80.0 / white)).clamp(0.0, 1.0);
+                let index = (v * 4096.0) as usize;
+                (srgb(index as f32 / 4096.0) * 255.0 + 0.5) as u8
+            };
+            for (bits, pixel) in (u16::MIN..=u16::MAX).zip(pixels.as_chunks::<4>().0) {
+                assert_eq!(*pixel, [level(!bits), level(bits.reverse_bits()), level(bits), 255]);
+            }
+        }
     }
 
     #[test]
