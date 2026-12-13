@@ -8,12 +8,43 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, size, title } = await import('../web/src/types.ts');
+const { afterRemoval, choose, reconcile, size, title } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Refresh keeps pending removals and conflicting stars until the first matching clip catches up', () => {
+  const clips = Object.freeze([
+    { path: 'a', starred: true }, { path: 'b', starred: false },
+    { path: 'b', starred: true }, { path: 'c', starred: false }
+  ]);
+  const gone = new Set(['a', 'missing', 'b']);
+  const stars = new Map([['a', true], ['b', true], ['c', false], ['missing', false]]);
+  reconcile(clips, gone, stars);
+  assert.deepEqual([...gone], ['a', 'b']);
+  assert.deepEqual([...stars], [['b', true]]);
+  reconcile(clips.slice(2), gone, stars);
+  assert.deepEqual([...gone], ['b']);
+  assert.equal(stars.size, 0);
+  reconcile([], gone, stars);
+  assert.equal(gone.size, 0);
+});
+
+test('Bulk refresh scans the snapshot once, not once per pending path', () => {
+  let reads = 0;
+  const clips = Array.from({ length: 256 }, (_, i) => ({
+    get path() { reads++; return String(i); },
+    starred: true
+  }));
+  const stars = new Map(Array.from({ length: 64 }, (_, i) => [String(i * 4), true]));
+  const gone = new Set(['missing']);
+  reconcile(clips, gone, stars);
+  assert.equal(stars.size, 0);
+  assert.equal(gone.size, 0);
+  assert.ok(reads <= clips.length * 2);
+});
 
 test('Removal moves focus in display order, then wraps past the removed prefix', () => {
   const [a, b, c, d, e] = Array.from({ length: 5 }, () => clip('Same label'));

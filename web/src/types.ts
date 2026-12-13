@@ -237,6 +237,33 @@ export function games(clips: Clip[]): Game[] {
   return [...found.values()];
 }
 
+// Keep optimistic edits until disk catches up. For a batch, look for all
+// pending paths in one pass, preserving the first match as with find().
+export function reconcile(clips: readonly Clip[], gone: Set<string>, stars: Map<string, boolean>) {
+  const count = gone.size + stars.size;
+  if (!count) return;
+  let index: Map<string, Clip | null> | undefined;
+  // A single click or a few edits need no temporary map.
+  if (count > 4) {
+    index = new Map();
+    for (const path of gone) index.set(path, null);
+    for (const path of stars.keys()) index.set(path, null);
+    let left = index.size;
+    for (const clip of clips) {
+      if (index.get(clip.path) !== null) continue;
+      index.set(clip.path, clip);
+      if (--left === 0) break;
+    }
+  }
+  function lookup(path: string) {
+    if (index) return index.get(path);
+    for (const clip of clips) if (clip.path === path) return clip;
+    return undefined;
+  }
+  for (const path of gone) if (!lookup(path)) gone.delete(path);
+  for (const [path, on] of stars) if ((lookup(path)?.starred ?? on) === on) stars.delete(path);
+}
+
 // Removal keeps display order. After the last removed clip, wrap to the first
 // survivor: that's where the removed prefix and the visible list first differ.
 export function afterRemoval(clips: readonly Clip[], removed: readonly Clip[]): Clip | undefined {
