@@ -8,7 +8,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { choose, title } = await import('../web/src/types.ts');
+const { choose, size, title } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -38,4 +38,39 @@ test('Name filters before sorting, keeps clip identity, and picks up new metadat
   assert.equal(choose(clips, query)[0], a);
   assert.deepEqual(choose(clips, { ...query, show: 'images' }), [clips[3]]);
   assert.deepEqual(choose(clips, { ...query, show: 'starred' }), []);
+});
+
+test('File sizes preserve binary units, locale rules, precision and rounding across render turns', async () => {
+  const values = [0, 1, 1024, 1025, 102399, 102400, 2 ** 20 - 1, 2 ** 30 - 1, 2 ** 30, 2 ** 42, Number.MAX_SAFE_INTEGER];
+  for (const digits of [undefined, 0, 1, 2, 4]) {
+    for (const bytes of values) {
+      const [value, places, unit] = bytes >= 2 ** 30
+        ? [bytes / 2 ** 30, 2, 'GB']
+        : bytes >= 102400 || !bytes
+          ? [bytes / 2 ** 20, 1, 'MB']
+          : [Math.ceil(bytes / 1024), 0, 'KB'];
+      const amount = value.toLocaleString(undefined, { minimumFractionDigits: digits ?? places, maximumFractionDigits: digits ?? places });
+      assert.equal(size(bytes, digits), amount + ' ' + unit);
+    }
+    await Promise.resolve();
+  }
+  assert.throws(() => size(1024, -1), RangeError);
+});
+
+test('Card sizes release their formatter before the next render', async (t) => {
+  const NumberFormat = Intl.NumberFormat;
+  let locale = 'en-US';
+  let created = 0;
+  t.mock.method(Intl, 'NumberFormat', function (requested, options) {
+    created++;
+    return new NumberFormat(requested ?? locale, options);
+  });
+  const expected = () => new NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(1.5) + ' MB';
+  const bytes = 1.5 * 2 ** 20;
+  for (let i = 0; i < 10; i++) assert.equal(size(bytes), expected());
+  assert.equal(created, 1);
+  await Promise.resolve();
+  locale = 'de-DE';
+  assert.equal(size(bytes), expected());
+  assert.equal(created, 2);
 });

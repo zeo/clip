@@ -172,10 +172,24 @@ export function bufferCost(s: Settings): string {
 export const GB = 2 ** 30;
 const MB = 2 ** 20;
 
+// A render formats many card sizes in one turn. Reuse up to three formatters
+// for that batch only; the next turn picks up the current default locale.
+const amounts = new Map<number, Intl.NumberFormat>();
+
 // in the powers of 1024 explorer shows, so a size here matches the file's properties
 export function size(bytes: number, digits?: number): string {
-  const n = (value: number, places: number) =>
-    value.toLocaleString(undefined, { minimumFractionDigits: digits ?? places, maximumFractionDigits: digits ?? places });
+  const n = (value: number, places: number) => {
+    const precision = digits ?? places;
+    let format = amounts.get(precision);
+    if (!format) {
+      format = new Intl.NumberFormat(undefined, { minimumFractionDigits: precision, maximumFractionDigits: precision });
+      if (precision === 0 || precision === 1 || precision === 2) {
+        if (!amounts.size) queueMicrotask(() => amounts.clear());
+        amounts.set(precision, format);
+      }
+    }
+    return format.format(value);
+  };
   if (bytes >= GB) return `${n(bytes / GB, 2)} GB`;
   return bytes >= 100 * 1024 || bytes === 0 ? `${n(bytes / MB, 1)} MB` : `${n(Math.ceil(bytes / 1024), 0)} KB`;
 }
