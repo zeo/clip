@@ -109,10 +109,29 @@
     if (next && box?.contains(document.activeElement)) move(next.path);
   }
 
+  function card(path: string) {
+    return box?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`);
+  }
+
   function move(path: string) {
     focused = path;
-    box?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)?.focus();
+    card(path)?.focus();
   }
+
+  // A refresh or sort can replace a session and drop its focused card from the DOM.
+  // Only restore the path captured for this render, and never take focus from another control.
+  let restore: string | undefined;
+  $effect.pre(() => {
+    const active = document.activeElement;
+    restore = sessions.length && active instanceof HTMLElement && box?.contains(active) ? active.dataset.path : undefined;
+  });
+  $effect(() => {
+    if (!sessions.length || restore === undefined) return;
+    const path = restore;
+    restore = undefined;
+    if (document.activeElement !== document.body || !document.hasFocus()) return;
+    if (!document.querySelector('dialog[open], [role="dialog"]')) card(path)?.focus({ preventScroll: true });
+  });
 
   function vertical(from: HTMLElement, dir: 1 | -1, far = 0): HTMLElement {
     return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far);
