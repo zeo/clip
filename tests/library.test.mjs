@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
+import { verticalCard } from '../web/src/navigation.ts';
 import { preparePlayers } from '../web/src/players.ts';
 import { queueStill, waitForVideo } from '../web/src/stills.ts';
 
@@ -16,6 +17,45 @@ hooks.deregister();
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+function card(top, left) {
+  return {
+    reads: 0,
+    getBoundingClientRect() {
+      this.reads++;
+      return { top, left };
+    }
+  };
+}
+
+test('Vertical navigation chooses the closest card on the next row, not the starting card', () => {
+  const from = card(45.25, 300);
+  const same = card(45.5, 400);
+  const above = card(-78, 300);
+  const left = card(180.25, 0);
+  const right = card(179.75, 150);
+  const below = card(350, 300);
+  const cards = [above, from, same, left, right, below];
+  assert.equal(verticalCard(from, cards, 1), right);
+  assert.deepEqual(cards.map((c) => c.reads), [1, 1, 1, 1, 1, 1]);
+  assert.equal(verticalCard(from, cards, -1), above);
+  assert.equal(verticalCard(above, cards, -1), above);
+  assert.equal(verticalCard(below, cards, 1), below);
+  assert.equal(verticalCard(from, [], 1), from);
+});
+
+test('Page navigation crosses gaps, keeps the first horizontal tie and stops at the last available row', () => {
+  const from = card(10.25, 150);
+  const near = card(210, 150);
+  const first = card(310, 100);
+  const tied = card(310, 200);
+  const last = card(480, 150);
+  const cards = [from, last, first, tied, near];
+  assert.equal(verticalCard(from, cards, 1, 200), first);
+  assert.equal(verticalCard(from, cards, 1, 500), last);
+  assert.equal(verticalCard(last, cards, -1, 270), near);
+  assert.equal(verticalCard(last, cards, -1, 500), from);
+});
 
 test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
   const events = [];

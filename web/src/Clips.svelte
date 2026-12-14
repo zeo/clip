@@ -2,6 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
+  import { verticalCard } from './navigation';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
 
@@ -113,15 +114,8 @@
     box?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)?.focus();
   }
 
-  // up and down go to the nearest card in the row above or below, as drawn, so they cross sessions too
   function vertical(from: HTMLElement, dir: 1 | -1, far = 0): HTMLElement {
-    const here = from.getBoundingClientRect();
-    const top = (el: HTMLElement) => Math.round(el.getBoundingClientRect().top);
-    const past = [...box!.querySelectorAll<HTMLElement>('[role="option"]')].filter((el) => dir * (top(el) - here.top) > 1);
-    const rows = [...new Set(past.map(top))].sort((a, b) => dir * (a - b));
-    const row = rows.find((t) => Math.abs(t - here.top) >= far) ?? rows[rows.length - 1];
-    const x = (el: HTMLElement) => Math.abs(el.getBoundingClientRect().left - here.left);
-    return past.filter((el) => top(el) === row).reduce((best, el) => (x(el) < x(best) ? el : best), from);
+    return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far);
   }
 
   function keys(e: KeyboardEvent) {
