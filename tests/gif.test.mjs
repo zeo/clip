@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { gif } from '../web/src/gif.ts';
 
-async function encodeGif(start, end, { fit = 0, still = false, width = 1, height = 1, pixels } = {}) {
+async function encodeGif(start, end, { fit = 0, still = false, width = 1, height = 1, pixels, onprogress } = {}) {
   let frame = 0;
   const video = {
     videoWidth: width,
@@ -20,7 +20,11 @@ async function encodeGif(start, end, { fit = 0, still = false, width = 1, height
   globalThis.document = { createElement: (tag) => tag === 'video' ? video : { getContext: () => pen } };
   let progress;
   try {
-    const bytes = await gif('clip.mp4', { start, end, middle: null, fit }, (pct) => (progress = pct), () => false);
+    const report = (pct) => {
+      progress = pct;
+      onprogress?.(pct);
+    };
+    const bytes = await gif('clip.mp4', { start, end, middle: null, fit }, report, () => false);
     return { data: Buffer.from(bytes), progress };
   } finally {
     delete globalThis.document;
@@ -169,4 +173,33 @@ test('GIF packs narrow row spans and preserves gaps, screen edges and duplicate 
   assert.equal(createHash('sha256').update(data).digest('hex'), 'ee2057cbe43e5b9d30f9036b7c24b06627f866eb98ce8207ecc8867362ba05c7');
   // Room for the screen, first frame, wider second change and palette scratch.
   assert.ok(allocated < 4 * width * height, `allocated ${allocated} samples`);
+});
+
+test('GIF fit stops doomed attempts but keeps the best fitting resolution and exact byte limits', async () => {
+  const width = 480;
+  const height = 16;
+  const pixels = (frame) => {
+    // Replay the same ten samples when the encoder retries at a smaller size.
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = (i / 4 + frame % 10) % 256;
+      data[i + 3] = 255;
+    }
+    return data;
+  };
+  // Exact sizes and hashes of the complete attempts before early exit.
+  for (const [fit, hash] of [
+    [15524, 'e4e7eb0bc691542697f1f58d62726f22bef6398ed39fc21c25b44c4b19026f23'],
+    [10195, '8444dcfea568b49c915d5821873e1313016923d3a6cdcbdd63fea49ab37c03fb'],
+    [8773, '37532da6bf22b69d990ef16eb730bc861d8d300ea88b2db3d8e189fdffc2a526']
+  ]) {
+    const { data, progress } = await encodeGif(0, 1, { width, height, pixels, fit });
+    assert.equal(progress, 100);
+    assert.equal(data.length, fit);
+    assert.equal(createHash('sha256').update(data).digest('hex'), hash);
+  }
+  // With no room even for a header, neither pass should encode a second frame.
+  const reports = [];
+  await assert.rejects(encodeGif(0, 1, { width, height, pixels, fit: 1, onprogress: (p) => reports.push(p) }), /trim it shorter/);
+  assert.ok(Math.max(...reports) <= 80);
 });

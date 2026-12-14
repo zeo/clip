@@ -50,21 +50,26 @@ export async function gif(src: string, cut: Cut, progress: (pct: number) => void
       video.onloadeddata = done;
       video.onerror = () => fail("couldn't open the clip");
     });
+    const last = RUNGS.length - 1;
+    const rate = (r: (typeof RUNGS)[number]) => r.fps * r.edge * r.edge;
     let rung = cut.fit ? 1 : 0;
     for (;;) {
       const { edge, fps } = RUNGS[rung];
-      const out = await encode(video, cut, edge, fps, progress, cancelled);
-      if (!cut.fit || out.length <= cut.fit) {
+      // Once even the second-smallest rung no longer fits the estimate,
+      // more bytes cannot change which size to try next. On the final
+      // two rungs there's at most one choice as soon as we exceed fit.
+      const limit = rung >= last - 1 ? cut.fit : Math.ceil((rate(RUNGS[rung]) * cut.fit) / rate(RUNGS[last - 1]));
+      const out = await encode(video, cut, edge, fps, limit, progress, cancelled);
+      if (out && (!cut.fit || out.length <= cut.fit)) {
         progress(100);
         return out;
       }
-      const rate = (r: (typeof RUNGS)[number]) => r.fps * r.edge * r.edge;
-      const room = (rate(RUNGS[rung]) * cut.fit) / out.length;
-      if (rung === RUNGS.length - 1) {
+      if (rung === last) {
         throw `couldn't get the gif under ${Math.round(cut.fit / 1e6)} MB, trim it shorter or pick a bigger size`;
       }
+      const room = out ? (rate(RUNGS[rung]) * cut.fit) / out.length : 0;
       const smaller = RUNGS.findIndex((r, i) => i > rung && rate(r) <= room);
-      rung = smaller === -1 ? RUNGS.length - 1 : smaller;
+      rung = smaller === -1 ? last : smaller;
     }
   } finally {
     video.removeAttribute('src');
@@ -72,7 +77,15 @@ export async function gif(src: string, cut: Cut, progress: (pct: number) => void
   }
 }
 
-async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: number, progress: (pct: number) => void, cancelled: () => boolean) {
+async function encode(
+  video: HTMLVideoElement,
+  cut: Cut,
+  edge: number,
+  fps: number,
+  limit: number,
+  progress: (pct: number) => void,
+  cancelled: () => boolean
+) {
   const narrow = cut.middle === null ? 1 : Math.min(1, (video.videoHeight * 9) / 16 / video.videoWidth);
   const sw = video.videoWidth * narrow;
   const sx = cut.middle === null ? 0 : Math.min(video.videoWidth - sw, Math.max(0, (cut.middle - narrow / 2) * video.videoWidth));
@@ -240,6 +253,7 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
       }
     }
     lzw(pixels.subarray(start, start + w * h), out, codes);
+    if (limit && out.length > limit) return null;
   }
   hold(frames.length);
   out.put(0x3b);
