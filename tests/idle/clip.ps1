@@ -13,6 +13,39 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ClipWindow {
+    // MainWindowHandle can select winit's visible, zero-size event target
+    // even when Clip only has its tray. Match the real windows by process.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
+    private static IntPtr Find(uint pid, string cls, string title) {
+        IntPtr h = IntPtr.Zero;
+        while ((h = FindWindowEx(IntPtr.Zero, h, cls, title)) != IntPtr.Zero) {
+            uint owner;
+            GetWindowThreadProcessId(h, out owner);
+            if (owner == pid) return h;
+        }
+        return IntPtr.Zero;
+    }
+    public static IntPtr Main(uint pid) { return Find(pid, "Window Class", "clip"); }
+    public static IntPtr Tray(uint pid) { return Find(pid, "ceri-tray", "ceri tray"); }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder cls, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder title, int size);
+    public static string Describe(IntPtr h, uint pid) {
+        if (h == IntPtr.Zero) return "none";
+        uint owner;
+        GetWindowThreadProcessId(h, out owner);
+        if (owner != pid) return "not owned";
+        var cls = new System.Text.StringBuilder(256);
+        var title = new System.Text.StringBuilder(256);
+        GetClassName(h, cls, cls.Capacity);
+        GetWindowText(h, title, title.Capacity);
+        var name = title.ToString();
+        if (name != "clip" && name != "ceri tray" && name != "Winit Thread Event Target") name = "(other)";
+        return String.Format("pid={0} class={1} title={2} visible={3} minimized={4}", owner, cls, name, IsWindowVisible(h), IsIconic(h));
+    }
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
@@ -27,6 +60,18 @@ public static class ClipWindow {
 }
 '@
 
+function Show-Probes([string]$Label) {
+    $app.Refresh()
+    $seeded = Test-Path -LiteralPath (Join-Path $dir 'library.json')
+    $cached = Test-Path -LiteralPath (Join-Path $cache 'icon.png')
+    $bad = Test-Path -LiteralPath (Join-Path $dir 'settings.json.bad')
+    $pending = Test-Path -LiteralPath (Join-Path $thumbs 'idle-probe.jpg')
+    Write-Host "${Label}: library=$seeded icon=$cached settingsRejected=$bad libraryProbePending=$pending"
+    Write-Host "Generic: $([ClipWindow]::Describe($app.MainWindowHandle, $app.Id))"
+    Write-Host "Main: $([ClipWindow]::Describe([ClipWindow]::Main($app.Id), $app.Id))"
+    Write-Host "Tray: $([ClipWindow]::Describe([ClipWindow]::Tray($app.Id), $app.Id))"
+}
+
 function Wait-For([string]$What, [scriptblock]$Ready) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -34,7 +79,8 @@ function Wait-For([string]$What, [scriptblock]$Ready) {
         if ($app.HasExited) { throw "Clip exited while waiting for $What (exit: $($app.ExitCode))" }
         if (& $Ready) { return }
         if ($clock.Elapsed.TotalSeconds -gt 40) {
-            throw "Timed out: $What. Window handle: $($app.MainWindowHandle). Check runtime and profile initialization."
+            Show-Probes $What
+            throw "Timed out: $What"
         }
         Start-Sleep -Milliseconds 100
     } while ($true)
@@ -43,16 +89,16 @@ function Wait-For([string]$What, [scriptblock]$Ready) {
 function Test-Phase([string]$State) {
     $app.Refresh()
     if ($app.HasExited) { return $false }
-    $hwnd = $app.MainWindowHandle
-    if ($State -eq 'tray') { return $hwnd -eq [IntPtr]::Zero }
-    if ($hwnd -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'clip') { return $false }
-    $owner = [uint32]0
-    $null = [ClipWindow]::GetWindowThreadProcessId($hwnd, [ref]$owner)
-    return $owner -eq $app.Id -and [ClipWindow]::IsWindowVisible($hwnd) -and
+    $tray = [ClipWindow]::Tray($app.Id)
+    if ($tray -eq [IntPtr]::Zero) { return $false }
+    $hwnd = [ClipWindow]::Main($app.Id)
+    if ($State -eq 'tray') { return $hwnd -eq [IntPtr]::Zero -and [ClipWindow]::Ping($tray) }
+    return $hwnd -ne [IntPtr]::Zero -and [ClipWindow]::IsWindowVisible($hwnd) -and
         [ClipWindow]::IsIconic($hwnd) -eq ($State -eq 'minimized') -and [ClipWindow]::Ping($hwnd)
 }
 
 function Record-Idle([string]$Label, [string]$State) {
+    Show-Probes $Label
     Start-Sleep -Seconds 15
     $report = Measure-IdleMemory -RootId $app.Id -Phase $Label -Verify {
         if (!(Test-Phase $State)) { throw "Window left expected state: $State" }
@@ -114,19 +160,23 @@ try {
         (Test-Path -LiteralPath (Join-Path $dir 'library.json')) -and
         (Test-Path -LiteralPath (Join-Path $cache 'icon.png')) -and (Test-Phase 'tray')
     }
+    if (Test-Path -LiteralPath (Join-Path $dir 'settings.json.bad')) { throw 'Seed settings were rejected' }
     Record-Idle 'cold-tray' 'tray'
     Open-Clip
     Record-Idle 'visible' 'visible'
 
-    if (![ClipWindow]::ShowWindowAsync($app.MainWindowHandle, 6)) { throw 'Minimize request failed' }
+    if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 6)) { throw 'Minimize request failed' }
     Wait-For 'minimized' { Test-Phase 'minimized' }
     Record-Idle 'minimized' 'minimized'
 
-    if (![ClipWindow]::ShowWindowAsync($app.MainWindowHandle, 9)) { throw 'Restore request failed' }
+    if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 9)) { throw 'Restore request failed' }
     Wait-For 'restored' { Test-Phase 'visible' }
     Record-Idle 'restored' 'visible'
 
-    if (!$app.CloseMainWindow()) { throw 'Close request failed' }
+    $main = [ClipWindow]::Main($app.Id)
+    if ($main -eq [IntPtr]::Zero -or ![ClipWindow]::PostMessage($main, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Close request failed'
+    }
     Wait-For 'close to tray' { (Test-Phase 'tray') -and (Test-Path -LiteralPath (Join-Path $dir 'window.json')) }
     Record-Idle 'closed-to-tray' 'tray'
     Open-Clip
