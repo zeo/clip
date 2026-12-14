@@ -141,3 +141,32 @@ test('GIF holds a large first frame across output growth and a multi-byte delay'
   assert.notEqual(control, -1);
   assert.equal(data.readUInt16LE(control + 4), 325);
 });
+
+test('GIF packs narrow row spans and preserves gaps, screen edges and duplicate delays', async (t) => {
+  const width = 480;
+  const height = 270;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const pixels = (frame) => {
+    if (frame === 0 || frame === 5) return rgba;
+    for (let y = 0; y < height; y++) {
+      const x = y % 2 ? width - 1 : 0;
+      rgba[4 * (y * width + x)] ^= 255;
+      if (frame === 2) rgba[4 * (y * width + 200)] = 128;
+    }
+    return rgba;
+  };
+  // Count allocated 16-bit samples, not noisy process memory or wall time.
+  const Original = globalThis.Uint16Array;
+  let allocated = 0;
+  t.after(() => { globalThis.Uint16Array = Original; });
+  globalThis.Uint16Array = class extends Original {
+    constructor(...args) {
+      super(...args);
+      if (!(args[0] instanceof ArrayBuffer)) allocated += this.length;
+    }
+  };
+  const { data } = await encodeGif(0, 10 / 15, { width, height, pixels });
+  assert.equal(createHash('sha256').update(data).digest('hex'), 'ee2057cbe43e5b9d30f9036b7c24b06627f866eb98ce8207ecc8867362ba05c7');
+  // Room for the screen, first frame, wider second change and palette scratch.
+  assert.ok(allocated < 4 * width * height, `allocated ${allocated} samples`);
+});

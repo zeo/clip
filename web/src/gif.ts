@@ -91,10 +91,10 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   let count = Math.max(1, Math.ceil((cut.end - cut.start) * fps));
   // Players often stretch 0 or 1 tick to 100 ms. Hold the previous frame for that tail instead.
   if (count > 1 && duration - ticks(count - 1) < 2) count--;
-  // Keep changed rows only. A timer at the top and subtitles at the bottom
-  // needn't retain the entire still image between them on every frame.
-  const frames: { top: number; rows: Uint16Array | null; keys: Uint16Array }[] = [];
-  const changedRows = new Uint16Array(height);
+  // Keep only the changed span of each row for small overlays and cursor moves.
+  // Each span stores the row, first changed column and exclusive end column.
+  const frames: { top: number; spans: Uint16Array | null; keys: Uint16Array }[] = [];
+  const spans = new Uint16Array(3 * height);
   const screen = new Uint16Array(width * height);
   // One lookup per channel for each of the 16 positions in the dither pattern.
   const quant = new Uint8Array(16 * 256);
@@ -107,31 +107,40 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
     pen.drawImage(video, sx, 0, sw, video.videoHeight, 0, 0, width, height);
     const rgba = pen.getImageData(0, 0, width, height).data;
     let used = 0;
+    let length = 0;
     for (let y = 0, p = 0; y < height; y++) {
-      let changed = false;
+      let first = width;
+      let end = 0;
       for (let x = 0; x < width; x++, p++) {
         const d = ((y & 3) << 10) | ((x & 3) << 8);
         const key = (quant[d | rgba[p * 4]] << 10) | (quant[d | rgba[p * 4 + 1]] << 5) | quant[d | rgba[p * 4 + 2]];
         if (i && screen[p] === key) continue;
         screen[p] = key;
         counts[key]++;
-        changed = true;
+        if (x < first) first = x;
+        end = x + 1;
       }
-      if (changed) changedRows[used++] = y;
+      if (end) {
+        spans[used++] = y;
+        spans[used++] = first;
+        spans[used++] = end;
+        length += end - first;
+      }
     }
-    const top = used ? changedRows[0] : 0;
-    const end = used ? changedRows[used - 1] + 1 : 0;
-    // Keep a single slice unless packing halves storage, including row numbers.
-    if (!used || (end - top) * width < 2 * used * (width + 1)) {
-      frames.push({ top, rows: null, keys: screen.slice(top * width, end * width) });
+    const top = used ? spans[0] : 0;
+    const end = used ? spans[used - 3] + 1 : 0;
+    // Keep a single slice unless packing halves storage, including span metadata.
+    if (!used || (end - top) * width < 2 * (length + used)) {
+      frames.push({ top, spans: null, keys: screen.slice(top * width, end * width) });
     } else {
-      const rows = changedRows.slice(0, used);
-      const keys = new Uint16Array(used * width);
-      for (let j = 0; j < used; j++) {
-        const start = rows[j] * width;
-        keys.set(screen.subarray(start, start + width), j * width);
+      const keys = new Uint16Array(length);
+      for (let j = 0, write = 0; j < used; j += 3) {
+        const row = spans[j] * width;
+        const first = spans[j + 1];
+        const end = spans[j + 2];
+        for (let x = first; x < end; x++) keys[write++] = screen[row + x];
       }
-      frames.push({ top, rows, keys });
+      frames.push({ top, spans: spans.slice(0, used), keys });
     }
     progress(Math.round((80 * (i + 1)) / count));
   }
@@ -179,12 +188,17 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
   for (let i = 0; i < frames.length; i++) {
     if (cancelled()) throw CANCELLED;
     const frame = frames[i];
-    // Sparse frames skip some rows inside the rectangle. Clear their stale pixels.
-    if (frame.rows) pixels.fill(CLEAR);
+    // Sparse frames skip pixels inside the rectangle. Clear their stale values.
+    if (frame.spans) {
+      const last = frame.spans[frame.spans.length - 3];
+      pixels.fill(CLEAR, frame.top * width, (last + 1) * width);
+    }
     let [left, top, right, bottom] = [width, height, -1, -1];
     for (let j = 0, read = 0; read < frame.keys.length; j++) {
-      const y = frame.rows ? frame.rows[j] : frame.top + j;
-      for (let x = 0, p = y * width; x < width; x++, p++) {
+      const y = frame.spans ? frame.spans[3 * j] : frame.top + j;
+      const first = frame.spans ? frame.spans[3 * j + 1] : 0;
+      const end = frame.spans ? frame.spans[3 * j + 2] : width;
+      for (let x = first, p = y * width + first; x < end; x++, p++) {
         const k = index(frame.keys[read++]);
         if (shown[p] === k) {
           pixels[p] = CLEAR;
@@ -198,7 +212,7 @@ async function encode(video: HTMLVideoElement, cut: Cut, edge: number, fps: numb
       }
     }
     // A 15 s, 480×270 export can hold 55 MiB in sampled frames. Release each as the output grows.
-    frame.rows = null;
+    frame.spans = null;
     const buffer = frame.keys.buffer;
     if ('transfer' in buffer && typeof buffer.transfer === 'function') buffer.transfer(0);
     else frame.keys = new Uint16Array(0);
