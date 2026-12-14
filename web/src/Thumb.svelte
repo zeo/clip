@@ -1,6 +1,6 @@
 <script lang="ts" module>
   import { fileSrc, invoke } from './host';
-  import { queueStill, waitForVideo, type StillTask } from './stills';
+  import { queueStill, waitForVideo, watchStill, type StillTask } from './stills';
 
   const LONG_SIDE = 640;
 
@@ -64,28 +64,27 @@
   let failed = $state(false);
   const shown = $derived(clip.thumb ?? made);
 
+  let near = $state(false);
+
   function watch(node: HTMLElement) {
-    if (clip.thumb) return;
-    let destroyed = false;
     let cancel: (() => void) | undefined;
-    const io = new IntersectionObserver(
-      ([entry]) => {
-        if (destroyed || cancel || !entry.isIntersecting) return;
-        io.disconnect();
+    const stop = watchStill(node, (visible) => {
+      near = visible;
+      if (!visible) {
+        cancel?.();
+        cancel = undefined;
+      } else if (!shown && !failed && !cancel) {
         const { path, kind } = clip;
         cancel = queueStill(
           (task) => (kind === 'image' ? picture(path, task) : grab(path, task)),
           (thumb) => (made = thumb),
           () => (failed = true)
         );
-      },
-      { rootMargin: '200px' }
-    );
-    io.observe(node);
+      }
+    });
     return {
       destroy() {
-        destroyed = true;
-        io.disconnect();
+        stop();
         cancel?.();
       }
     };
@@ -93,8 +92,8 @@
 </script>
 
 <div class="thumb" use:watch>
-  {#if shown}<img src={fileSrc(shown)} alt="" draggable="false" />{:else if failed}<span class="thumb-none">No preview</span>{/if}
-  {#if live && clip.kind === 'clip'}
+  {#if near && shown}<img src={fileSrc(shown)} alt="" draggable="false" />{:else if failed}<span class="thumb-none">No preview</span>{/if}
+  {#if near && live && clip.kind === 'clip'}
     <!-- svelte-ignore a11y_media_has_caption -->
     <video src={fileSrc(clip.path)} autoplay muted loop></video>
   {/if}

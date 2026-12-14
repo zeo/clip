@@ -3,7 +3,7 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { verticalCard } from '../web/src/navigation.ts';
 import { preparePlayers } from '../web/src/players.ts';
-import { queueStill, waitForVideo } from '../web/src/stills.ts';
+import { queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
 const hooks = registerHooks({
@@ -305,4 +305,53 @@ test('Card sizes release their formatter before the next render', async (t) => {
   locale = 'de-DE';
   assert.equal(size(bytes), expected());
   assert.equal(created, 2);
+});
+
+test('Thumbnail cards share visibility tracking, release media on hide and ignore stale observers', (t) => {
+  const previous = { document: globalThis.document, observer: globalThis.IntersectionObserver };
+  t.after(() => {
+    if (previous.document === undefined) delete globalThis.document;
+    else globalThis.document = previous.document;
+    if (previous.observer === undefined) delete globalThis.IntersectionObserver;
+    else globalThis.IntersectionObserver = previous.observer;
+  });
+  const observers = [];
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  globalThis.IntersectionObserver = class {
+    nodes = new Set();
+    constructor(callback) { observers.push(this); this.callback = callback; }
+    observe(node) { this.nodes.add(node); }
+    unobserve(node) { this.nodes.delete(node); }
+    disconnect() { this.nodes.clear(); }
+    report(...nodes) {
+      this.callback(nodes.map(([target, isIntersecting]) => ({ target, isIntersecting })), this);
+    }
+  };
+
+  const a = {}, b = {};
+  const visible = new Set();
+  const track = (node) => watchStill(node, (near) => near ? visible.add(node) : visible.delete(node));
+  const stopA = track(a);
+  const stopB = track(b);
+  assert.equal(observers.length, 1);
+  const [first] = observers;
+  first.report([a, true], [b, false]);
+  assert.deepEqual([...visible], [a]);
+  first.report([a, false], [b, true]);
+  assert.deepEqual([...visible], [b]);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(visible.size, 0);
+  assert.equal(first.nodes.size, 0);
+  stopA();
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(observers.length, 2);
+  assert.deepEqual([...observers[1].nodes], [b]);
+  first.report([b, true]);
+  assert.equal(visible.size, 0);
+  observers[1].report([b, true]);
+  assert.deepEqual([...visible], [b]);
+  stopB();
+  assert.equal(observers[1].nodes.size, 0);
 });

@@ -1,3 +1,41 @@
+// Keep the cards in the layout for scrolling and keyboard navigation, but only
+// mount their media near the viewport. One observer serves the entire window.
+const cards = new Map<Element, (near: boolean) => void>();
+let observer: IntersectionObserver | undefined;
+
+function watch() {
+  return new IntersectionObserver((entries, source) => {
+    if (source !== observer) return; // a batch queued before the window was hidden
+    for (const entry of entries) cards.get(entry.target)?.(entry.isIntersecting);
+  }, { rootMargin: '200px', scrollMargin: '200px 0px' });
+}
+
+function visibility() {
+  if (document.hidden) {
+    observer?.disconnect();
+    observer = undefined;
+    for (const show of cards.values()) show(false);
+  } else if (!observer && cards.size) {
+    observer = watch();
+    for (const node of cards.keys()) observer.observe(node);
+  }
+}
+
+export function watchStill(node: Element, show: (near: boolean) => void) {
+  if (!cards.size) document.addEventListener('visibilitychange', visibility);
+  cards.set(node, show);
+  if (!document.hidden) (observer ??= watch()).observe(node);
+  return () => {
+    cards.delete(node);
+    observer?.unobserve(node);
+    if (!cards.size) {
+      document.removeEventListener('visibilitychange', visibility);
+      observer?.disconnect();
+      observer = undefined;
+    }
+  };
+}
+
 // A queued still belongs to the mounted card, not to the path. Another card
 // can ask for the same file while the first is being removed.
 const waiting = new Set<() => Promise<void>>();
