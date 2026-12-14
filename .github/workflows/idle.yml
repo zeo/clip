@@ -1,0 +1,38 @@
+name: Windows idle footprint
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tests/idle/**', '.github/workflows/idle.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check sampler accounting
+        shell: pwsh
+        run: ./tests/idle/test-process-memory.ps1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - run: npm ci
+      - run: npm run build
+      - run: cargo build --release --locked
+      - name: Sample tray, window, minimize and reopen
+        shell: pwsh
+        timeout-minutes: 6
+        run: ./tests/idle/clip.ps1
