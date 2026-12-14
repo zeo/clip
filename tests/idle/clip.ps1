@@ -1,6 +1,7 @@
-# Empty-library baseline on a disposable hosted Windows runner. No real clips,
+# Empty-library baseline or first video preview on a disposable hosted Windows runner. No real clips,
 # games, installer or signed release. The sampler and fixture are from
 # zeo/termie@b9801a7bedad517b462f23914fdbf285f30165bc, tests/idle.
+param([switch]$Preview, [switch]$TimeOnly, [switch]$Baseline)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
 
@@ -72,7 +73,7 @@ function Show-Probes([string]$Label) {
     Write-Host "Tray: $([ClipWindow]::Describe([ClipWindow]::Tray($app.Id), $app.Id))"
 }
 
-function Wait-For([string]$What, [scriptblock]$Ready) {
+function Wait-For([string]$What, [scriptblock]$Ready, [int]$PollMs = 100) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $app.Refresh()
@@ -82,7 +83,7 @@ function Wait-For([string]$What, [scriptblock]$Ready) {
             Show-Probes $What
             throw "Timed out: $What"
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds $PollMs
     } while ($true)
 }
 
@@ -113,6 +114,14 @@ function Record-Idle([string]$Label, [string]$State) {
     $report | ConvertTo-Json -Depth 9 -Compress
 }
 
+function Close-Clip {
+    $main = [ClipWindow]::Main($app.Id)
+    if ($main -eq [IntPtr]::Zero -or ![ClipWindow]::PostMessage($main, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Close request failed'
+    }
+    Wait-For 'close to tray' { (Test-Phase 'tray') -and (Test-Path -LiteralPath (Join-Path $dir 'window.json')) }
+}
+
 function Open-Clip {
     # Verify a real renderer-to-host round trip, not just a responsive blank
     # window. App.svelte requests clips on mount; only that command prunes
@@ -129,8 +138,32 @@ function Open-Clip {
     }
     Wait-For 'responsive Clip window and library IPC' {
         (Test-Phase 'visible') -and !(Test-Path -LiteralPath $marker)
-    }
+    } -PollMs 10
     Write-Output "Responsive window and library refresh (ms, includes relaunch): $($timer.ElapsedMilliseconds)"
+
+    if ($Preview) {
+        # The real Thumb.svelte path must load the video, seek to 1s, draw it
+        # and call save_thumb. A blank image or the first frame is not success.
+        Wait-For 'first video preview' {
+            @(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count -eq 1
+        } -PollMs 10
+        $elapsed = $timer.ElapsedMilliseconds
+        $jpeg = (Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).FullName
+        Start-Sleep -Milliseconds 100 # file creation precedes the last write
+        Add-Type -AssemblyName System.Drawing
+        $bitmap = [System.Drawing.Bitmap]::new($jpeg)
+        try {
+            $pixel = $bitmap.GetPixel(320,180)
+            if ($bitmap.Width -ne 640 -or $bitmap.Height -ne 360 -or
+                $pixel.G -lt 180 -or $pixel.R -gt 70 -or $pixel.B -gt 70) {
+                throw 'Expected the green frame after seek'
+            }
+        } finally {
+            $bitmap.Dispose()
+        }
+        if (!(Test-Phase 'visible')) { throw 'Preview window is no longer responsive' }
+        Write-Output "Verified green first preview (ms, includes relaunch): $elapsed"
+    }
 }
 
 $id = 'idle-' + [guid]::NewGuid().ToString('N')
@@ -143,6 +176,10 @@ $thumbs = Join-Path $cache 'thumbs'
 foreach ($path in @($dir, $cache, $folder, $thumbs)) {
     New-Item -ItemType Directory -Path $path | Out-Null
 }
+if ($Preview) {
+    # Synthetic H.264, 24fps: red 0–0.5s, lime 0.5–2s. No personal media.
+    Copy-Item -LiteralPath "$PSScriptRoot/preview.mp4" -Destination $folder
+}
 $settings = @{
     folder = $folder; startWithWindows = $false; openOnStart = $false; closeToTray = $true
     auto = @(); sources = @(); mic = $false; record = @(); hotkeys = @()
@@ -150,7 +187,8 @@ $settings = @{
 }
 $settings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'settings.json') -Encoding utf8NoBOM
 $info = [Diagnostics.ProcessStartInfo]::new()
-$info.FileName = (Resolve-Path "$PSScriptRoot/../../target/release/clip.exe").Path
+$build = if ($Baseline) { 'idle-baseline' } else { 'release' }
+$info.FileName = (Resolve-Path "$PSScriptRoot/../../target/$build/clip.exe").Path
 $info.UseShellExecute = $false
 $info.Environment['CLIP_PROFILE'] = $id
 
@@ -161,6 +199,16 @@ try {
         (Test-Path -LiteralPath (Join-Path $cache 'icon.png')) -and (Test-Phase 'tray')
     }
     if (Test-Path -LiteralPath (Join-Path $dir 'settings.json.bad')) { throw 'Seed settings were rejected' }
+    if ($Preview) {
+        Start-Sleep -Seconds 2
+        Open-Clip
+        if (!$TimeOnly) {
+            Record-Idle 'visible-with-video' 'visible'
+            Close-Clip
+            Record-Idle 'closed-after-video' 'tray'
+        }
+        return
+    }
     Record-Idle 'cold-tray' 'tray'
     Open-Clip
     Record-Idle 'visible' 'visible'
@@ -173,11 +221,7 @@ try {
     Wait-For 'restored' { Test-Phase 'visible' }
     Record-Idle 'restored' 'visible'
 
-    $main = [ClipWindow]::Main($app.Id)
-    if ($main -eq [IntPtr]::Zero -or ![ClipWindow]::PostMessage($main, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Close request failed'
-    }
-    Wait-For 'close to tray' { (Test-Phase 'tray') -and (Test-Path -LiteralPath (Join-Path $dir 'window.json')) }
+    Close-Clip
     Record-Idle 'closed-to-tray' 'tray'
     Open-Clip
     Record-Idle 'reopened' 'visible'
