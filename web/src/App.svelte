@@ -57,7 +57,7 @@
   let query = $state({ search: '' });
   const current = $derived(clips.find((clip) => clip.path === opened));
   // the list the clip was opened from, for stepping to the clip before or after it
-  let siblings = $state<string[]>([]);
+  let siblings = $state.raw<readonly string[]>([]);
   const step = $derived.by(() => {
     const at = siblings.indexOf(opened ?? '');
     const near = (n: number) => {
