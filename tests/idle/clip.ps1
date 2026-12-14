@@ -1,7 +1,7 @@
 # Empty-library baseline or first video preview on a disposable hosted Windows runner. No real clips,
 # games, installer or signed release. The sampler and fixture are from
 # zeo/termie@b9801a7bedad517b462f23914fdbf285f30165bc, tests/idle.
-param([switch]$Preview, [switch]$TimeOnly, [switch]$Baseline)
+param([switch]$Preview)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
 
@@ -187,8 +187,7 @@ $settings = @{
 }
 $settings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'settings.json') -Encoding utf8NoBOM
 $info = [Diagnostics.ProcessStartInfo]::new()
-$build = if ($Baseline) { 'idle-baseline' } else { 'release' }
-$info.FileName = (Resolve-Path "$PSScriptRoot/../../target/$build/clip.exe").Path
+$info.FileName = (Resolve-Path "$PSScriptRoot/../../target/release/clip.exe").Path
 $info.UseShellExecute = $false
 $info.Environment['CLIP_PROFILE'] = $id
 
@@ -202,11 +201,9 @@ try {
     if ($Preview) {
         Start-Sleep -Seconds 2
         Open-Clip
-        if (!$TimeOnly) {
-            Record-Idle 'visible-with-video' 'visible'
-            Close-Clip
-            Record-Idle 'closed-after-video' 'tray'
-        }
+        Record-Idle 'visible-with-video' 'visible'
+        Close-Clip
+        Record-Idle 'closed-after-video' 'tray'
         return
     }
     Record-Idle 'cold-tray' 'tray'

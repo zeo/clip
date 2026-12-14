@@ -40,38 +40,3 @@ jobs:
         shell: pwsh
         timeout-minutes: 4
         run: ./tests/idle/clip.ps1 -Preview
-
-      # One-run comparison on a disposable working tree. Neither binary is published.
-      - name: Compare deferring the video warm-up until the library has video
-        shell: pwsh
-        timeout-minutes: 12
-        run: |
-          New-Item -ItemType Directory -Path target/idle-baseline | Out-Null
-          Copy-Item target/release/clip.exe target/idle-baseline/
-          $file = 'src/app.rs'
-          $source = [IO.File]::ReadAllText($file)
-          $start = '    ceri::warm_video();'
-          $end = '    library::prune(&thumbs, &clips);'
-          if (!$source.Contains($start) -or !$source.Contains($end)) { throw 'Source differs' }
-          $deferred = @'
-              if clips.iter().any(|clip| clip.kind == library::Kind::Clip) {
-                  ceri::warm_video();
-              }
-          '@
-          try {
-              [IO.File]::WriteAllText($file, $source.Replace($start, '').Replace($end, "$deferred`n$end"))
-              cargo build --release --locked
-              if ($LASTEXITCODE) { throw 'Experimental build failed' }
-          } finally {
-              [IO.File]::WriteAllText($file, $source)
-          }
-          Write-Host 'Deferred empty library'
-          ./tests/idle/clip.ps1
-          Write-Host 'Deferred library with video'
-          ./tests/idle/clip.ps1 -Preview
-          foreach ($i in 0..4) {
-              foreach ($before in @((($i % 2) -eq 0), (($i % 2) -ne 0))) {
-                  Write-Host "Preview pair $i baseline=$before"
-                  ./tests/idle/clip.ps1 -Preview -TimeOnly -Baseline:$before
-              }
-          }
