@@ -317,7 +317,9 @@ pub fn trim(
         let parts: Vec<_> = tracks.iter().map(|&i| &all[i].1).collect();
         aac(&parts, length, aac_rate).map(|packets| vec![packets])
     } else {
-        tracks.iter().map(|&i| aac(&[&all[i].1], length, aac_rate)).collect()
+        (0..tracks.len())
+            .map(|index| encode_audio(aac_rate, |put| separate_chunks(&mut all, tracks, index, put)))
+            .collect()
     };
     let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
     // Only keep the names through muxing and any video retries, not the decoded PCM.
@@ -373,7 +375,7 @@ fn append_span(lane: &mut Vec<u8>, pcm: &[u8], (first, length): (i64, i64)) {
 const AUDIO_CHUNK: usize = RATE as usize / 10 * BLOCK;
 const JOIN_BLOCK: usize = 30 * AUDIO_CHUNK;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Pages<const N: usize> {
     pages: Vec<Vec<u8>>,
     length: usize,
@@ -436,16 +438,18 @@ impl Joined {
             }
         })
     }
+}
 
+impl<const N: usize> Pages<N> {
     fn chunks(self, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
         let mut pages = self.pages.into_iter();
         let mut page = Vec::new();
         for at in (0..self.length).step_by(AUDIO_CHUNK) {
-            let offset = at % JOIN_BLOCK;
+            let offset = at % N;
             if offset == 0 {
                 page = pages.next().unwrap_or_default();
                 if !page.is_empty() {
-                    page.resize(JOIN_BLOCK.min(self.length - at), 0);
+                    page.resize(N.min(self.length - at), 0);
                 }
             }
             let n = AUDIO_CHUNK.min(self.length - at);
@@ -655,6 +659,23 @@ fn cut_chunks(parts: &[&Cut], length: usize, mut put: impl FnMut(i64, &[u8]) -> 
         }
     }
     Ok(())
+}
+
+// Keep a reused lane until its last occurrence. Otherwise give the
+// encoder ownership so each PCM page drops as its packets accumulate.
+fn separate_chunks(
+    all: &mut [(String, Cut)],
+    tracks: &[usize],
+    index: usize,
+    put: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let track = tracks[index];
+    let lane = &mut all[track].1;
+    if tracks[index + 1..].contains(&track) {
+        cut_chunks(&[lane], lane.length, put)
+    } else {
+        std::mem::take(lane).chunks(put)
+    }
 }
 
 fn aac(parts: &[&Cut], length: usize, bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
@@ -1073,6 +1094,38 @@ mod tests {
             Err(E_FAIL.into())
         });
         assert_eq!(late.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
+    fn separate_exports_consume_pcm_only_on_the_final_use_of_each_lane() {
+        let length = 2 * AUDIO_CHUNK + BLOCK;
+        let lane = |value| {
+            let mut lane = Cut { pages: Vec::new(), length };
+            lane.write(0, &[value; BLOCK]);
+            lane.write(length - BLOCK, &[value; BLOCK]);
+            lane.pad();
+            (value.to_string(), lane)
+        };
+        let mut all = [lane(1), lane(2)];
+        let tracks = [1, 0, 1];
+        for (index, &track) in tracks.iter().enumerate() {
+            let mut chunks = 0;
+            separate_chunks(&mut all, &tracks, index, |pts, part| {
+                assert_eq!(pts, chunks * SECOND / 10);
+                assert_eq!(part.len(), if chunks == 2 { BLOCK } else { AUDIO_CHUNK });
+                let value = if chunks == 1 { 0 } else { track as u8 + 1 };
+                assert_eq!(&part[..BLOCK], &[value; BLOCK]);
+                assert!(silent(&part[BLOCK..]));
+                chunks += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(chunks, 3);
+            assert_eq!(all[track].1.pages.is_empty(), index != 0);
+        }
+        assert_eq!((&*all[0].0, &*all[1].0), ("1", "2"));
+        let error = separate_chunks(&mut [lane(1)], &[0], 0, |_, _| Err(E_ABORT.into())).unwrap_err();
+        assert_eq!(error.code(), E_ABORT);
     }
 
     #[test]
