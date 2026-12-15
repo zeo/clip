@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { appWindow, fileSrc, invoke, listen } from './host';
-  import appIcon from '../../icons/icon.png';
+  import appIcon from '../../icons/icon-128.png';
   import { art } from './art.svelte';
   import ClipPage from './Clip.svelte';
   import Shot from './Shot.svelte';
