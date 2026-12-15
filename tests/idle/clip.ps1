@@ -47,6 +47,8 @@ public static class ClipWindow {
         if (name != "clip" && name != "ceri tray" && name != "Winit Thread Event Target") name = "(other)";
         return String.Format("pid={0} class={1} title={2} visible={3} minimized={4}", owner, cls, name, IsWindowVisible(h), IsIconic(h));
     }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
@@ -112,6 +114,36 @@ function Record-Idle([string]$Label, [string]$State) {
         }
     }
     $report | ConvertTo-Json -Depth 9 -Compress
+}
+
+# A rough picture of the window in the log, 120x40 cells: space and . dark, + mid, # bright,
+# @ strongly coloured (the screenshots' gradients are; clip's own chrome isn't).
+function Show-Screen {
+    Add-Type -AssemblyName System.Drawing
+    $rect = [ClipWindow+RECT]::new()
+    if (![ClipWindow]::GetWindowRect([ClipWindow]::Main($app.Id), [ref]$rect)) { Write-Host 'screen: no window'; return }
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    $bitmap = [System.Drawing.Bitmap]::new($width, $height)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+        Write-Host "screen: ${width}x${height}"
+        for ($y = 0; $y -lt 40; ++$y) {
+            $line = [Text.StringBuilder]::new()
+            for ($x = 0; $x -lt 120; ++$x) {
+                $p = $bitmap.GetPixel([int](($x + 0.5) * $width / 120), [int](($y + 0.5) * $height / 40))
+                $high = [Math]::Max($p.R, [Math]::Max($p.G, $p.B))
+                $low = [Math]::Min($p.R, [Math]::Min($p.G, $p.B))
+                $cell = if ($high - $low -gt 60) { '@' } elseif ($high -gt 140) { '#' } elseif ($high -gt 60) { '+' } elseif ($high -gt 25) { '.' } else { ' ' }
+                [void]$line.Append($cell)
+            }
+            Write-Host "screen: |$line|"
+        }
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
 }
 
 function Close-Clip {
@@ -271,6 +303,8 @@ try {
         } catch {
             # say how far it got, from names this test made, and what clip logged
             Write-Host "Stills: $(@(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count) of 6"
+            Get-ChildItem -LiteralPath $folder -File | ForEach-Object { Write-Host "In the folder: $($_.Name), $($_.Length) bytes" }
+            Show-Screen
             $log = Join-Path $cache 'clip.log'
             if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 20 | ForEach-Object { Write-Host "log: $_" } }
             throw
