@@ -97,19 +97,64 @@ impl Held {
             Body::Disk(file, at) => (file, *at),
         };
         let mut data = vec![0; self.len];
-        let mut done = 0;
-        while done < data.len() {
-            match file.seek_read(&mut data[done..], at + done as u64)? {
-                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                read => done += read,
-            }
-        }
-        Ok(Arc::new(Packet { pts: self.pts, duration: self.duration, key: self.key, data }))
+        read_at(file, at, &mut data)?;
+        Ok(self.packet(data))
+    }
+
+    fn packet(&self, data: Vec<u8>) -> Arc<Packet> {
+        Arc::new(Packet { pts: self.pts, duration: self.duration, key: self.key, data })
     }
 }
 
-pub fn load(held: &[Held]) -> std::io::Result<Vec<Arc<Packet>>> {
-    held.iter().map(Held::load).collect()
+fn read_at(file: &File, at: u64, data: &mut [u8]) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        match file.seek_read(&mut data[done..], at + done as u64)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            read => done += read,
+        }
+    }
+    Ok(())
+}
+
+pub fn load(mut held: &[Held]) -> std::io::Result<Vec<Arc<Packet>>> {
+    // A ten-second stretch contains hundreds of small adjacent AAC packets.
+    // Read those together, but don't add an extra copy to large video frames.
+    const SMALL: usize = 4096;
+    const BATCH: usize = 16 * 1024;
+    let mut packets = Vec::with_capacity(held.len());
+    while let Some((first, rest)) = held.split_first() {
+        if let Body::Disk(file, at) = &first.body {
+            let mut size = 0;
+            let mut count = 0;
+            for sample in held {
+                let Body::Disk(other, offset) = &sample.body else { break };
+                if sample.len > SMALL || size + sample.len > BATCH {
+                    break;
+                }
+                if !Arc::ptr_eq(file, other) || *offset != *at + size as u64 {
+                    break;
+                }
+                size += sample.len;
+                count += 1;
+            }
+            if count > 1 {
+                let mut scratch = [0; BATCH];
+                read_at(file, *at, &mut scratch[..size])?;
+                let mut bytes = &scratch[..size];
+                for sample in &held[..count] {
+                    let (data, tail) = bytes.split_at(sample.len);
+                    packets.push(sample.packet(data.to_vec()));
+                    bytes = tail;
+                }
+                held = &held[count..];
+                continue;
+            }
+        }
+        packets.push(first.load()?);
+        held = rest;
+    }
+    Ok(packets)
 }
 
 /// Where a session's long buffer goes: a hidden folder of files that windows deletes as soon as
@@ -386,6 +431,33 @@ mod tests {
         assert!(ring.since(i64::MIN).is_empty());
         ring.push(Packet { pts: FRAME, duration: FRAME, key: true, data: vec![2] });
         assert_eq!(ring.since(i64::MIN).len(), 1);
+    }
+
+    #[test]
+    fn small_spool_reads_stop_at_gaps_segments_and_resident_packets() {
+        let dir = std::env::temp_dir().join(format!("clip-spool-batch-{}", std::process::id()));
+        let mut keep = Keep::spooled(Spool::open(&dir, 0).unwrap(), "lane");
+        let packet = |i: i64, size| Packet { pts: i * SECOND, duration: FRAME, key: true, data: vec![i as u8; size] };
+        let resident = Arc::new(packet(4, 3));
+        let mut held = vec![keep.hold(packet(0, 3)), keep.hold(packet(1, 23))];
+        drop(keep.hold(packet(2, 10))); // an omitted packet between reads
+        held.push(keep.hold(packet(3, 5)));
+        held.push(resident.clone().into());
+        for (i, size) in [(5, 0), (6, 40), (7, 8192), (8, 19), (60, 7), (61, 8)] {
+            held.push(keep.hold(packet(i, size)));
+        }
+        let read = load(&held).unwrap();
+        assert_eq!(read.len(), held.len());
+        assert!(Arc::ptr_eq(&read[3], &resident));
+        for (actual, expected) in read.iter().zip(&held) {
+            let wanted = expected.load().unwrap();
+            assert_eq!((actual.pts, actual.duration, actual.key), (wanted.pts, wanted.duration, wanted.key));
+            assert_eq!(actual.data, wanted.data);
+        }
+        held.last_mut().unwrap().len += 1;
+        assert_eq!(load(&held).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        drop((held, keep));
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
