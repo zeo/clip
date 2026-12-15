@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use serde::de::DeserializeOwned;
@@ -89,7 +90,7 @@ impl Marks {
     }
 
     pub fn starred(&self, folder: &Path, path: &Path) -> bool {
-        self.starred.contains(&key(folder, path))
+        !self.starred.is_empty() && self.starred.contains(&key(folder, path))
     }
 
     pub fn star(&mut self, folder: &Path, path: &Path, on: bool) {
@@ -177,11 +178,13 @@ fn sibling(file: &Path, tail: &str) -> PathBuf {
 
 /// What a file is by its extension, if the library shows it.
 pub fn kind(path: &Path) -> Option<Kind> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    match ext.as_str() {
-        "mp4" => Some(Kind::Clip),
-        "png" | "gif" => Some(Kind::Image),
-        _ => None,
+    let ext = path.extension()?;
+    if ext.eq_ignore_ascii_case("mp4") {
+        Some(Kind::Clip)
+    } else if ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("gif") {
+        Some(Kind::Image)
+    } else {
+        None
     }
 }
 
@@ -209,8 +212,42 @@ fn folder_name(dir: &Path) -> String {
 /// Every clip and image in `folder` and its app folders, then in each of `sources` that clip only
 /// reads, newest first and grouped into sessions. A file in a source that the clips folder has a copy
 /// of, by name and size, shows once.
-pub fn list(folder: &Path, sources: &[PathBuf], marks: &Marks, thumbs: &Path) -> Vec<Clip> {
-    let mut clips = inventory(folder, sources, marks, Some(thumbs));
+pub fn list(folder: &Path, sources: &[PathBuf], marks: &Mutex<Marks>, thumbs: &Path) -> Vec<Clip> {
+    list_with(folder, sources, marks, thumbs, crate::save::probe)
+}
+
+fn list_with(
+    folder: &Path,
+    sources: &[PathBuf],
+    marks: &Mutex<Marks>,
+    thumbs: &Path,
+    mut probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
+) -> Vec<Clip> {
+    // Snapshot ownership-sensitive file metadata, stars and marks together. Release
+    // the lock before opening videos, so saves and star edits needn't wait on them.
+    let mut clips = inventory(folder, sources, &marks.lock().expect("marks poisoned"), true);
+    for clip in &mut clips {
+        if clip.kind == Kind::Clip {
+            if let Ok(info) = probe(&clip.path) {
+                clip.seconds = info.seconds;
+                clip.fps = info.fps;
+                clip.hdr = info.mastering.is_some();
+            }
+        }
+        let path = thumb(thumbs, &clip.path, clip.modified, clip.bytes);
+        clip.thumb = path.is_file().then_some(path);
+    }
+    // Check once per app after the video probes, so even clips from different
+    // folders agree on the icon. Check again on every library refresh.
+    let mut icons = HashMap::new();
+    for clip in &mut clips {
+        let found = icons.entry(clip.app.as_str()).or_insert_with(|| {
+            let path = icon(thumbs, &clip.app);
+            path.is_file().then_some(path)
+        });
+        clip.icon = found.clone();
+    }
+    newest_first(&mut clips);
     let sessions = sessions(&clips.iter().map(|clip| (clip.app.as_str(), clip.modified)).collect::<Vec<_>>());
     clips.iter_mut().zip(sessions).for_each(|(clip, session)| clip.session = session);
     clips
@@ -219,10 +256,12 @@ pub fn list(folder: &Path, sources: &[PathBuf], marks: &Marks, thumbs: &Path) ->
 /// Cleanup uses the same files, metadata and newest-first ordering as the library, but
 /// doesn't need to open the videos or look up thumbnails, icons, marks or sessions.
 pub fn trim_folder(folder: &Path, marks: &Marks, cap: u64, before: u64) -> Vec<PathBuf> {
-    trim(&inventory(folder, &[], marks, None), marks, cap, before)
+    let mut clips = inventory(folder, &[], marks, false);
+    newest_first(&mut clips);
+    trim(&clips, marks, cap, before)
 }
 
-fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option<&Path>) -> Vec<Clip> {
+fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, include_marks: bool) -> Vec<Clip> {
     // clips saved before clip sorted them by app were all of the desktop
     let mut found: Vec<_> = scan(folder, "desktop").into_iter().map(|(entry, app)| (entry, app, None)).collect();
     if !sources.is_empty() {
@@ -244,7 +283,7 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option
             }
         }
     }
-    let mut clips: Vec<Clip> = found
+    found
         .into_iter()
         .filter_map(|(entry, app, source)| {
             let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
@@ -252,13 +291,12 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option
             let path = entry.path();
             let kind = kind(&path)?;
             let name = path.file_stem()?.to_string_lossy().into_owned();
-            let probe =
-                (previews.is_some() && kind == Kind::Clip).then(|| crate::save::probe(&path)).and_then(Result::ok);
-            let (seconds, fps) = probe.as_ref().map_or((0.0, 0.0), |probe| (probe.seconds, probe.fps));
-            let hdr = probe.is_some_and(|probe| probe.mastering.is_some());
-            let starred = marks.starred(folder, &path);
-            let at = previews.map(|_| marks.marks(folder, &path)).unwrap_or_default();
-            let thumb = previews.map(|dir| thumb(dir, &path, modified, meta.len())).filter(|thumb| thumb.is_file());
+            let (starred, at) = if include_marks && !marks.marked.is_empty() {
+                let key = key(folder, &path);
+                (marks.starred.contains(&key), marks.marked.get(&key).cloned().unwrap_or_default())
+            } else {
+                (marks.starred(folder, &path), Vec::new())
+            };
             let bytes = meta.len();
             Some(Clip {
                 path,
@@ -268,31 +306,21 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, previews: Option
                 name,
                 bytes,
                 modified,
-                seconds,
-                fps,
-                hdr,
+                seconds: 0.0,
+                fps: 0.0,
+                hdr: false,
                 starred,
                 marks: at,
                 session: 0,
-                thumb,
+                thumb: None,
                 icon: None,
             })
         })
-        .collect();
-    if let Some(dir) = previews {
-        // Check once per app after the video probes, so even clips from different
-        // folders agree on the icon. Check again on every library refresh.
-        let mut icons = HashMap::new();
-        for clip in &mut clips {
-            let found = icons.entry(clip.app.as_str()).or_insert_with(|| {
-                let path = icon(dir, &clip.app);
-                path.is_file().then_some(path)
-            });
-            clip.icon = found.clone();
-        }
-    }
+        .collect()
+}
+
+fn newest_first(clips: &mut [Clip]) {
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.modified));
-    clips
 }
 
 /// Numbers sessions for clips sorted newest first, in the order each session's newest clip comes.
@@ -622,6 +650,32 @@ mod tests {
     }
 
     #[test]
+    fn video_probes_allow_edits_without_mixing_two_mark_snapshots() {
+        let folder = std::env::temp_dir().join(format!("clip-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let paths = [folder.join("a.mp4"), folder.join("b.mp4")];
+        for path in &paths {
+            std::fs::write(path, b"clip").unwrap();
+        }
+        let marks = Mutex::new(Marks::default());
+        let thumbs = folder.join("thumbs");
+        let shown = list_with(&folder, &[], &marks, &thumbs, |_| {
+            let mut edit = marks.try_lock().expect("probe blocked a mark edit");
+            for path in &paths {
+                edit.star(&folder, path, true);
+                edit.mark(&folder, path, vec![1.0]);
+            }
+            Ok(crate::save::Probe { seconds: 2.0, fps: 60.0, tracks: Vec::new(), mastering: None })
+        });
+        assert_eq!(shown.len(), 2);
+        assert!(shown.iter().all(|c| !c.starred && c.marks.is_empty() && c.seconds == 2.0 && c.fps == 60.0));
+        let next = list(&folder, &[], &marks, &thumbs);
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|c| c.starred && c.marks == [1.0] && c.seconds == 0.0));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn icons_follow_each_refresh_across_app_folders() {
         let root = std::env::temp_dir().join(format!("clip-icons-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -640,7 +694,7 @@ mod tests {
         }
 
         let check = |present| {
-            let shown = list(&folder, std::slice::from_ref(&external), &Marks::default(), &thumbs);
+            let shown = list(&folder, std::slice::from_ref(&external), &Mutex::new(Marks::default()), &thumbs);
             assert_eq!(shown.len(), 8);
             for item in shown {
                 let expected = (present && item.app == "Game").then_some(&icon);
@@ -676,8 +730,11 @@ mod tests {
         marks.mark(&folder, &starred, vec![1.0]);
         std::fs::write(game.join(format!("live.mp4{PART}")), b"open").unwrap();
 
-        let shown = list(&folder, &[], &marks, &thumbs);
-        let cleanup = inventory(&folder, &[], &marks, None);
+        let locked = Mutex::new(marks);
+        let shown = list(&folder, &[], &locked, &thumbs);
+        let marks = locked.into_inner().unwrap();
+        let mut cleanup = inventory(&folder, &[], &marks, false);
+        newest_first(&mut cleanup);
         let keys = |clips: &[Clip]| {
             clips.iter().map(|c| (c.path.clone(), c.bytes, c.modified, c.kind, c.starred)).collect::<Vec<_>>()
         };
@@ -810,7 +867,7 @@ mod tests {
         write(medal.join("notes.txt"), b"4");
         let thumbs = root.join("thumbs");
         let listed = |sources: &[PathBuf]| {
-            let mut names: Vec<_> = list(&folder, sources, &Marks::default(), &thumbs)
+            let mut names: Vec<_> = list(&folder, sources, &Mutex::new(Marks::default()), &thumbs)
                 .into_iter()
                 .map(|clip| (clip.name, clip.app, clip.source, clip.kind))
                 .collect();
