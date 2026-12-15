@@ -264,8 +264,16 @@ try {
     if ($Shots) {
         Start-Sleep -Seconds 2
         Open-Clip
-        Wait-For 'stills of all six screenshots' {
-            @(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count -eq 6
+        try {
+            Wait-For 'stills of all six screenshots' {
+                @(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count -eq 6
+            }
+        } catch {
+            # say how far it got, from names this test made, and what clip logged
+            Write-Host "Stills: $(@(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count) of 6"
+            $log = Join-Path $cache 'clip.log'
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 20 | ForEach-Object { Write-Host "log: $_" } }
+            throw
         }
         Record-Idle 'visible-with-shots' 'visible'
         Close-Clip
