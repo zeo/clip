@@ -41,6 +41,10 @@ jobs:
         shell: pwsh
         timeout-minutes: 4
         run: ./tests/idle/clip.ps1 -Preview
+      - name: Sample the window after stills of six screenshots
+        shell: pwsh
+        timeout-minutes: 4
+        run: ./tests/idle/clip.ps1 -Shots
       - name: Compare retained metadata on adjacent library builds
         if: github.event_name == 'push'
         shell: pwsh

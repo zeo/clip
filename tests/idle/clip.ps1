@@ -1,7 +1,7 @@
-# Empty, metadata-only or first video preview on a disposable hosted Windows runner. No real clips,
-# games, installer or signed release. The sampler and fixture are from
+# Empty, metadata-only, first video preview or screenshot stills on a disposable hosted Windows
+# runner. No real clips, games, installer or signed release. The sampler and fixture are from
 # zeo/termie@b9801a7bedad517b462f23914fdbf285f30165bc, tests/idle.
-param([switch]$Preview, [ValidateSet('0','6000','30000')][int]$Metadata = 0)
+param([switch]$Preview, [switch]$Shots, [ValidateSet('0','6000','30000')][int]$Metadata = 0)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
 
@@ -185,7 +185,8 @@ function Write-LibraryFixture([string]$File, [int]$Count) {
         ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8NoBOM
 }
 
-if ($Metadata -and $Preview) { throw 'Metadata is a cold tray test only' }
+if ($Metadata -and ($Preview -or $Shots)) { throw 'Metadata is a cold tray test only' }
+if ($Preview -and $Shots) { throw 'Run the preview and screenshot tests separately' }
 $id = 'idle-' + [guid]::NewGuid().ToString('N')
 $name = 'clip-recorder-' + $id
 $dir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $name
@@ -199,6 +200,27 @@ foreach ($path in @($dir, $cache, $folder, $thumbs)) {
 if ($Preview) {
     # Synthetic H.264, 24fps: red 0–0.5s, lime 0.5–2s. No personal media.
     Copy-Item -LiteralPath "$PSScriptRoot/preview.mp4" -Destination $folder
+}
+if ($Shots) {
+    # Synthetic 2560x1440 screenshots, a gradient each. No personal media. The window makes a
+    # 640 px still of each, which is what this samples: what decoding them leaves behind.
+    Add-Type -AssemblyName System.Drawing
+    $whole = [System.Drawing.Rectangle]::new(0, 0, 2560, 1440)
+    for ($i = 0; $i -lt 6; ++$i) {
+        $bitmap = [System.Drawing.Bitmap]::new($whole.Width, $whole.Height)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $from = [System.Drawing.Color]::FromArgb(40 * $i, 90, 160)
+        $to = [System.Drawing.Color]::FromArgb(200, 30 * $i, 40)
+        $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($whole, $from, $to, [single](15 * $i))
+        try {
+            $graphics.FillRectangle($brush, $whole)
+            $bitmap.Save((Join-Path $folder "Shot $i.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+        } finally {
+            $brush.Dispose()
+            $graphics.Dispose()
+            $bitmap.Dispose()
+        }
+    }
 }
 if ($Metadata) {
     $library = Join-Path $dir 'library.json'
@@ -237,6 +259,17 @@ try {
         Record-Idle 'visible-with-video' 'visible'
         Close-Clip
         Record-Idle 'closed-after-video' 'tray'
+        return
+    }
+    if ($Shots) {
+        Start-Sleep -Seconds 2
+        Open-Clip
+        Wait-For 'stills of all six screenshots' {
+            @(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count -eq 6
+        }
+        Record-Idle 'visible-with-shots' 'visible'
+        Close-Clip
+        Record-Idle 'closed-after-shots' 'tray'
         return
     }
     Record-Idle 'cold-tray' 'tray'
