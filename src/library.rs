@@ -108,7 +108,9 @@ impl Marks {
     pub fn seed(&mut self, dir: &Path) {
         if !std::mem::replace(&mut self.seeded, true) {
             self.saved = None;
-            self.written.extend(scan(dir, "").iter().map(|(entry, _)| whole(&entry.path())));
+            visit_media(dir, "", |entry, _| {
+                self.written.insert(whole(&entry.path()));
+            });
         }
     }
 
@@ -221,18 +223,26 @@ pub fn kind(path: &Path) -> Option<Kind> {
 
 /// The files of `dir` and its app folders, with the app each belongs to. Files straight in `dir` go
 /// to `flat`.
-fn scan(dir: &Path, flat: &str) -> Vec<(std::fs::DirEntry, String)> {
+fn visit_media(dir: &Path, flat: &str, mut visit: impl FnMut(std::fs::DirEntry, &str)) {
     let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut found = Vec::new();
     for entry in entries(dir) {
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let app = entry.file_name().to_string_lossy().into_owned();
-            found.extend(entries(&entry.path()).map(|inner| (inner, app.clone())));
-        } else {
-            found.push((entry, flat.to_string()));
+            let app = entry.file_name();
+            let app = app.to_string_lossy();
+            for inner in entries(&entry.path()) {
+                if kind(Path::new(&inner.file_name())).is_some() {
+                    visit(inner, &app);
+                }
+            }
+        } else if kind(Path::new(&entry.file_name())).is_some() {
+            visit(entry, flat);
         }
     }
-    found.retain(|(entry, _)| kind(&entry.path()).is_some());
+}
+
+fn scan(dir: &Path, flat: &str) -> Vec<(std::fs::DirEntry, String)> {
+    let mut found = Vec::new();
+    visit_media(dir, flat, |entry, app| found.push((entry, app.to_owned())));
     found
 }
 
@@ -737,6 +747,37 @@ mod tests {
         check(true);
         std::fs::remove_file(icon.as_path()).unwrap();
         check(false);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn seeding_and_listing_agree_on_flat_and_nested_media_among_sidecars() {
+        let root = std::env::temp_dir().join(format!("clip-media-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Game/deeper")).unwrap();
+        for path in
+            ["flat.GIF", "Game/movie.Mp4", "Game/still.pNg", "meta.json", "Game/live.mp4.part", "Game/deeper/skip.mp4"]
+        {
+            std::fs::write(root.join(path), b"fixture").unwrap();
+        }
+        let mut marks = Marks::default();
+        marks.seed(&root);
+        let mut paths: Vec<_> = scan(&root, "desktop")
+            .into_iter()
+            .map(|(entry, app)| {
+                assert!(marks.ours(&entry.path()));
+                (entry.file_name(), app)
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                ("flat.GIF".into(), "desktop".into()),
+                ("movie.Mp4".into(), "Game".into()),
+                ("still.pNg".into(), "Game".into()),
+            ]
+        );
+        assert_eq!(marks.written.len(), 3);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
