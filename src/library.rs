@@ -414,14 +414,27 @@ fn sessions(clips: &[(&str, u64)]) -> Vec<usize> {
 
 /// Where a clip's still lives, named after what would change if the clip did.
 pub fn thumb(thumbs: &Path, path: &Path, modified: u64, bytes: u64) -> PathBuf {
-    thumbs.join(thumb_name(path, modified, bytes))
+    let hash = thumb_hash(path, modified, bytes);
+    thumbs.join(format!("{hash:016x}{THUMB_SUFFIX}"))
 }
 
-fn thumb_name(path: &Path, modified: u64, bytes: u64) -> String {
+// The size is in the name so stills from a smaller long side get made again.
+const THUMB_SUFFIX: &str = "-640.jpg";
+
+fn thumb_hash(path: &Path, modified: u64, bytes: u64) -> u64 {
     let mut hash = std::hash::DefaultHasher::new();
     (path, modified, bytes).hash(&mut hash);
-    // the size is in the name so stills from a smaller long side get made again
-    format!("{:016x}-640.jpg", hash.finish())
+    hash.finish()
+}
+
+// Exactly the names thumb() generates, including padding and lowercase.
+// Keep the expected hashes in the index, not a string per possible still.
+fn cached_hash(name: &str) -> Option<u64> {
+    let hex = name.strip_suffix(THUMB_SUFFIX)?;
+    if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// Where an app's exe icon lives, beside the stills.
@@ -446,8 +459,8 @@ fn refresh_thumbs(thumbs: &Path, clips: &mut [Clip]) {
     }
     let mut expected = HashMap::with_capacity(clips.len());
     for (i, clip) in clips.iter_mut().enumerate() {
-        let name = thumb_name(&clip.path, clip.modified, clip.bytes);
-        if let std::collections::hash_map::Entry::Vacant(slot) = expected.entry(name) {
+        let hash = thumb_hash(&clip.path, clip.modified, clip.bytes);
+        if let std::collections::hash_map::Entry::Vacant(slot) = expected.entry(hash) {
             slot.insert(i);
         } else {
             // Different paths can hash to the same cache name.
@@ -457,7 +470,7 @@ fn refresh_thumbs(thumbs: &Path, clips: &mut [Clip]) {
     for entry in entries {
         let Ok(entry) = entry else { return clips.iter_mut().for_each(check) };
         let name = entry.file_name();
-        if let Some(&i) = name.to_str().and_then(|name| expected.get(name)) {
+        if let Some(&i) = name.to_str().and_then(cached_hash).and_then(|hash| expected.get(&hash)) {
             let path = entry.path();
             if entry.file_type().is_ok_and(|kind| kind.is_file()) || path.is_file() {
                 clips[i].thumb = Some(path);
@@ -786,6 +799,21 @@ mod tests {
         assert_eq!(next.len(), 2);
         assert!(next.iter().all(|c| c.starred && c.marks == [1.0] && c.seconds == 0.0));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_exact_thumbnail_names_match_the_cache() {
+        assert_eq!(cached_hash("000000000000000a-640.jpg"), Some(10));
+        assert_eq!(cached_hash("ffffffffffffffff-640.jpg"), Some(u64::MAX));
+        for other in [
+            "a-640.jpg",
+            "000000000000000A-640.jpg",
+            "+00000000000000a-640.jpg",
+            "000000000000000a-320.jpg",
+            "000000000000000a-640.JPG",
+        ] {
+            assert_eq!(cached_hash(other), None);
+        }
     }
 
     #[test]
