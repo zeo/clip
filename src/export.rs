@@ -92,6 +92,10 @@ fn pcm_bytes(t: i64) -> usize {
 
 const SILENCE: &[u8] = &[0; AUDIO_CHUNK];
 
+fn silent(data: &[u8]) -> bool {
+    data.chunks(AUDIO_CHUNK).all(|part| part == &SILENCE[..part.len()])
+}
+
 /// Keep the cut as packets arrive. A completely silent lane stays empty; pad
 /// the tail of an audible lane only after all tracks decode successfully.
 fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>) -> Result<Vec<u8>> {
@@ -119,7 +123,7 @@ fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8
                 let part = &data[lo - start..hi - start];
                 // A muted mic can deliver hours of actual zero samples. Once sound
                 // starts, normal placement fills in the missing leading silence.
-                if kept.is_empty() && part.chunks(AUDIO_CHUNK).all(|p| p == &SILENCE[..p.len()]) {
+                if kept.is_empty() && silent(part) {
                     continue;
                 }
                 let dest = out + (lo - from)..out + (hi - from);
@@ -431,7 +435,15 @@ impl Joined {
         while !data.is_empty() {
             let index = at / JOIN_BLOCK;
             let offset = at % JOIN_BLOCK;
+            let (part, rest) = data.split_at(data.len().min(JOIN_BLOCK - offset));
+            data = rest;
+            at += part.len();
             if self.pages.len() <= index {
+                // In-order writes: until a page has sound, leaving it absent
+                // already represents silence, even across a clip boundary.
+                if silent(part) {
+                    continue;
+                }
                 self.pages.resize_with(index + 1, Vec::new);
             }
             let page = &mut self.pages[index];
@@ -439,16 +451,12 @@ impl Joined {
                 page.reserve_exact(JOIN_BLOCK.min(self.length - index * JOIN_BLOCK));
             }
             page.resize(offset, 0);
-            let n = data.len().min(JOIN_BLOCK - offset);
-            page.extend_from_slice(&data[..n]);
-            data = &data[n..];
-            at += n;
+            page.extend_from_slice(part);
         }
     }
 
     fn chunks(self, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
         let mut pages = self.pages.into_iter();
-        let mut silence = Vec::new();
         let mut page = Vec::new();
         for at in (0..self.length).step_by(AUDIO_CHUNK) {
             let offset = at % JOIN_BLOCK;
@@ -459,12 +467,7 @@ impl Joined {
                 }
             }
             let n = AUDIO_CHUNK.min(self.length - at);
-            let pcm = if page.is_empty() {
-                silence.resize(n, 0);
-                &silence[..]
-            } else {
-                &page[offset..offset + n]
-            };
+            let pcm = if page.is_empty() { &SILENCE[..n] } else { &page[offset..offset + n] };
             put((at / BLOCK) as i64 * SECOND / RATE as i64, pcm)?;
         }
         Ok(())
@@ -955,6 +958,41 @@ mod tests {
             assert_eq!(pts, (at / BLOCK) as i64 * SECOND / RATE as i64);
             assert_eq!(data.len(), (length - at).min(RATE as usize / 10 * BLOCK));
             assert_eq!(data, &expected[at..at + data.len()]);
+            at += data.len();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(at, length);
+    }
+
+    #[test]
+    fn joined_silent_packets_stay_sparse_until_the_first_sound_in_each_page() {
+        let length = 3 * JOIN_BLOCK + BLOCK;
+        let mut lane = Joined { pages: Vec::new(), length };
+        let zeros = vec![0; JOIN_BLOCK + BLOCK];
+        lane.append(0, (0, 3 * SECOND), |put| {
+            put(0, &zeros);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lane.pages.capacity(), 0);
+
+        // A nonzero frame at the end of one page followed by silence on
+        // the next mustn't allocate both. Keep the final partial chunk too.
+        let mut packet = vec![3; BLOCK];
+        packet.extend_from_slice(&zeros);
+        lane.write(2 * JOIN_BLOCK - BLOCK, &packet);
+        assert_eq!(lane.pages.len(), 2);
+        assert!(lane.pages[0].is_empty());
+        let mut at = 0;
+        lane.chunks(|pts, data| {
+            assert_eq!(pts, (at / BLOCK) as i64 * SECOND / RATE as i64);
+            if at + data.len() == 2 * JOIN_BLOCK {
+                assert!(silent(&data[..data.len() - BLOCK]));
+                assert_eq!(&data[data.len() - BLOCK..], &[3; BLOCK]);
+            } else {
+                assert!(silent(data));
+            }
             at += data.len();
             Ok(())
         })
