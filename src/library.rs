@@ -57,24 +57,46 @@ pub struct Marks {
     written: HashSet<String>,
     /// the files in clip's own default folder were taken as written once
     seeded: bool,
+    /// Where this snapshot already exists. Startup seeds and trims on
+    /// separate threads; neither needs to rewrite an unchanged library.
+    #[serde(skip)]
+    saved: Option<PathBuf>,
 }
 
 impl Marks {
     /// The library in `file`, or an empty one with what went wrong when it can't be read.
     pub fn load(file: &Path) -> (Self, Option<String>) {
-        match read_json(file) {
-            Ok(marks) => (marks.unwrap_or_default(), None),
+        match read_json::<Self>(file) {
+            Ok(Some(mut marks)) => {
+                marks.saved = Some(file.to_owned());
+                (marks, None)
+            }
+            Ok(None) => (Self::default(), None),
             // a library that can't be read isn't seeded again, so its clips stay out of cleanup
             Err(e) => (Self { seeded: true, ..Self::default() }, Some(e)),
         }
     }
 
-    pub fn store(&self, file: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        write_json(file, &json).map_err(|e| format!("can't save the library: {e}"))
+    pub fn store(&mut self, file: &Path) -> Result<(), String> {
+        if self.saved.as_deref() == Some(file) && file.is_file() {
+            return Ok(());
+        }
+        // A star or marker edit rewrites the library. Don't build another
+        // full copy of every path and timestamp as a single string.
+        replace_json(file, |out| {
+            use std::io::Write;
+            let entries = self.written.len() + self.starred.len() + self.marked.len();
+            let mut buffer = std::io::BufWriter::with_capacity((entries * 64).clamp(128, 128 * 1024), out);
+            serde_json::to_writer_pretty(&mut buffer, self)?;
+            buffer.flush()
+        })
+        .map_err(|e| format!("can't save the library: {e}"))?;
+        self.saved = Some(file.to_owned());
+        Ok(())
     }
 
     pub fn wrote(&mut self, path: &Path) {
+        self.saved = None;
         self.written.insert(whole(path));
     }
 
@@ -85,6 +107,7 @@ impl Marks {
     /// Takes every clip and image already in `dir` as clip's, once, for clips saved before clip kept count.
     pub fn seed(&mut self, dir: &Path) {
         if !std::mem::replace(&mut self.seeded, true) {
+            self.saved = None;
             self.written.extend(scan(dir, "").iter().map(|(entry, _)| whole(&entry.path())));
         }
     }
@@ -94,6 +117,7 @@ impl Marks {
     }
 
     pub fn star(&mut self, folder: &Path, path: &Path, on: bool) {
+        self.saved = None;
         let key = key(folder, path);
         if on {
             self.starred.insert(key);
@@ -107,6 +131,7 @@ impl Marks {
     }
 
     pub fn mark(&mut self, folder: &Path, path: &Path, at: Vec<f64>) {
+        self.saved = None;
         if at.is_empty() {
             self.marked.remove(&key(folder, path));
         } else {
@@ -115,6 +140,7 @@ impl Marks {
     }
 
     pub fn moved(&mut self, folder: &Path, from: &Path, to: &Path) {
+        self.saved = None;
         if self.starred.remove(&key(folder, from)) {
             self.starred.insert(key(folder, to));
         }
@@ -127,6 +153,7 @@ impl Marks {
     }
 
     pub fn forget(&mut self, folder: &Path, path: &Path) {
+        self.saved = None;
         self.starred.remove(&key(folder, path));
         self.marked.remove(&key(folder, path));
         self.written.remove(&whole(path));
@@ -158,13 +185,17 @@ pub fn read_json<T: DeserializeOwned>(file: &Path) -> Result<Option<T>, String> 
     })
 }
 
-/// Writes `text` beside `file` and moves it over, so a crash or a full drive mid write leaves the
-/// old file whole.
 pub fn write_json(file: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    replace_json(file, |out| out.write_all(text.as_bytes()))
+}
+
+/// Finish and sync the sibling before renaming, so a crash or a full drive
+/// mid-write leaves the old file whole.
+fn replace_json(file: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let part = sibling(file, ".new");
     let written = std::fs::File::create(&part).and_then(|mut out| {
-        out.write_all(text.as_bytes())?;
+        write(&mut out)?;
         out.sync_all()
     });
     written.and_then(|()| std::fs::rename(&part, file)).inspect_err(|_| drop(std::fs::remove_file(&part)))
@@ -828,12 +859,80 @@ mod tests {
         let file = root.join("library.json");
         assert_eq!(read_json::<Marks>(&file).map(|m| m.is_none()), Ok(true), "no file yet is no error");
         std::fs::write(&file, b"{\"starred\": [").unwrap();
-        let (marks, problem) = Marks::load(&file);
+        let (mut marks, problem) = Marks::load(&file);
         assert!(problem.is_some_and(|e| e.contains("library.json.bad")));
         assert!(marks.seeded, "a library that couldn't be read isn't seeded over");
         assert_eq!(std::fs::read(root.join("library.json.bad")).unwrap(), b"{\"starred\": [");
         marks.store(&file).unwrap();
         assert!(Marks::load(&file).1.is_none() && !root.join("library.json.new").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_startup_skips_the_write_but_failed_edits_retry() {
+        let root = std::env::temp_dir().join(format!("clip-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("library.json");
+        // Old profiles may be valid but not seeded yet.
+        write_json(&file, "{}").unwrap();
+        let (mut marks, _) = Marks::load(&file);
+        marks.seed(&root);
+        marks.store(&file).unwrap();
+        assert!(Marks::load(&file).0.seeded);
+        // An existing directory in place of the temporary file fails any write attempt.
+        let part = sibling(&file, ".new");
+        std::fs::create_dir(&part).unwrap();
+        let (mut marks, _) = Marks::load(&file);
+        marks.seed(&root);
+        marks.store(&file).unwrap();
+        let old = root.join("first.mp4");
+        let new = root.join("last.mp4");
+        marks.wrote(&old);
+        assert!(marks.store(&file).is_err());
+        assert!(!Marks::load(&file).0.ours(&old));
+        std::fs::remove_dir(&part).unwrap();
+        marks.store(&file).unwrap();
+        assert!(Marks::load(&file).0.ours(&old));
+        marks.star(&root, &old, true);
+        marks.store(&file).unwrap();
+        assert!(Marks::load(&file).0.starred(&root, &old));
+        marks.mark(&root, &old, vec![1.5]);
+        marks.store(&file).unwrap();
+        assert_eq!(Marks::load(&file).0.marks(&root, &old), [1.5]);
+        marks.moved(&root, &old, &new);
+        marks.store(&file).unwrap();
+        assert!(Marks::load(&file).0.ours(&new));
+        marks.forget(&root, &new);
+        marks.store(&file).unwrap();
+        assert!(!Marks::load(&file).0.ours(&new));
+        std::fs::remove_file(&file).unwrap();
+        marks.store(&file).unwrap();
+        assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_large_snapshot_matches_pretty_json_and_keeps_the_old_file_on_a_late_error() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("clip-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("library.json");
+        let mut marks = Marks::default();
+        for i in 0..2000 {
+            let path = root.join(format!("Racing Game/Žaidimas {i}.mp4"));
+            marks.wrote(&path);
+            marks.mark(&root, &path, vec![0.25, 30.0]);
+        }
+        let expected = serde_json::to_vec_pretty(&marks).unwrap();
+        marks.store(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        let write = replace_json(&file, |out| {
+            out.write_all(b"partial")?;
+            Err(std::io::Error::other("late error"))
+        });
+        assert!(write.is_err());
+        assert!(!sibling(&file, ".new").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&root);
     }
 
