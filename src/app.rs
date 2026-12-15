@@ -1765,8 +1765,7 @@ fn clips(shared: &Shared) -> Vec<Clip> {
         (settings.folder.clone(), settings.sources.clone())
     };
     let thumbs = shared.cache.join("thumbs");
-    let clips = library::list(&folder, &sources, &shared.marks, &thumbs);
-    library::prune(&thumbs, &clips);
+    let clips = library::list_and_prune(&folder, &sources, &shared.marks, &thumbs);
     // a folder that's away for a moment lists nothing, which mustn't drop every game's art
     if folder.is_dir() {
         let live = shared.status.lock().expect("status poisoned").app.clone();

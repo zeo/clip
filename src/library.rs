@@ -252,8 +252,8 @@ fn folder_name(dir: &Path) -> String {
 
 /// Every clip and image in `folder` and its app folders, then in each of `sources` that clip only
 /// reads, newest first and grouped into sessions. A file in a source that the clips folder has a copy
-/// of, by name and size, shows once.
-pub fn list(folder: &Path, sources: &[PathBuf], marks: &Mutex<Marks>, thumbs: &Path) -> Vec<Clip> {
+/// of, by name and size, shows once. The same pass drops obsolete cached stills.
+pub fn list_and_prune(folder: &Path, sources: &[PathBuf], marks: &Mutex<Marks>, thumbs: &Path) -> Vec<Clip> {
     list_with(folder, sources, marks, thumbs, crate::save::probe)
 }
 
@@ -275,9 +275,8 @@ fn list_with(
                 clip.hdr = info.mastering.is_some();
             }
         }
-        let path = thumb(thumbs, &clip.path, clip.modified, clip.bytes);
-        clip.thumb = path.is_file().then_some(path);
     }
+    refresh_thumbs(thumbs, &mut clips);
     // Check once per app after the video probes, so even clips from different
     // folders agree on the icon. Check again on every library refresh.
     let mut icons = HashMap::new();
@@ -386,10 +385,14 @@ fn sessions(clips: &[(&str, u64)]) -> Vec<usize> {
 
 /// Where a clip's still lives, named after what would change if the clip did.
 pub fn thumb(thumbs: &Path, path: &Path, modified: u64, bytes: u64) -> PathBuf {
+    thumbs.join(thumb_name(path, modified, bytes))
+}
+
+fn thumb_name(path: &Path, modified: u64, bytes: u64) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     (path, modified, bytes).hash(&mut hash);
     // the size is in the name so stills from a smaller long side get made again
-    thumbs.join(format!("{:016x}-640.jpg", hash.finish()))
+    format!("{:016x}-640.jpg", hash.finish())
 }
 
 /// Where an app's exe icon lives, beside the stills.
@@ -397,11 +400,40 @@ pub fn icon(thumbs: &Path, app: &str) -> PathBuf {
     thumbs.with_file_name("icons").join(format!("{app}.png"))
 }
 
-/// Drops stills whose clip has gone.
-pub fn prune(thumbs: &Path, clips: &[Clip]) {
-    let kept: HashSet<&Path> = clips.iter().filter_map(|clip| clip.thumb.as_deref()).collect();
-    for entry in std::fs::read_dir(thumbs).into_iter().flatten().flatten() {
-        if !kept.contains(entry.path().as_path()) {
+/// Match stills in the directory walk already needed for pruning, rather
+/// than asking the filesystem about every possible thumbnail first.
+fn refresh_thumbs(thumbs: &Path, clips: &mut [Clip]) {
+    let check = |clip: &mut Clip| {
+        let path = thumb(thumbs, &clip.path, clip.modified, clip.bytes);
+        clip.thumb = path.is_file().then_some(path);
+    };
+    let mut entries = match std::fs::read_dir(thumbs) {
+        Ok(entries) => entries.peekable(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => return clips.iter_mut().for_each(check),
+    };
+    if entries.peek().is_none() {
+        return;
+    }
+    let mut expected = HashMap::with_capacity(clips.len());
+    for (i, clip) in clips.iter_mut().enumerate() {
+        let name = thumb_name(&clip.path, clip.modified, clip.bytes);
+        if let std::collections::hash_map::Entry::Vacant(slot) = expected.entry(name) {
+            slot.insert(i);
+        } else {
+            // Different paths can hash to the same cache name.
+            check(clip);
+        }
+    }
+    for entry in entries {
+        let Ok(entry) = entry else { return clips.iter_mut().for_each(check) };
+        let name = entry.file_name();
+        if let Some(&i) = name.to_str().and_then(|name| expected.get(name)) {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) || path.is_file() {
+                clips[i].thumb = Some(path);
+            }
+        } else {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -710,10 +742,48 @@ mod tests {
         });
         assert_eq!(shown.len(), 2);
         assert!(shown.iter().all(|c| !c.starred && c.marks.is_empty() && c.seconds == 2.0 && c.fps == 60.0));
-        let next = list(&folder, &[], &marks, &thumbs);
+        let next = list_and_prune(&folder, &[], &marks, &thumbs);
         assert_eq!(next.len(), 2);
         assert!(next.iter().all(|c| c.starred && c.marks == [1.0] && c.seconds == 0.0));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_cache_walk_keeps_current_stills_and_forgets_changed_or_deleted_images() {
+        let root = std::env::temp_dir().join(format!("clip-stills-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let folder = root.join("library");
+        let thumbs = root.join("thumbs");
+        std::fs::create_dir(&folder).unwrap();
+        let shot = folder.join("frame.png");
+        std::fs::write(&shot, b"old").unwrap();
+        let read = || list_and_prune(&folder, &[], &Mutex::new(Marks::default()), &thumbs);
+        let old = read().pop().unwrap();
+        assert!(old.thumb.is_none());
+        std::fs::create_dir(&thumbs).unwrap();
+        assert!(read()[0].thumb.is_none());
+        let cached = thumb(&thumbs, &old.path, old.modified, old.bytes);
+        let stale = thumbs.join("old-320.jpg");
+        std::fs::write(&cached, b"current").unwrap();
+        std::fs::write(&stale, b"orphan").unwrap();
+        assert_eq!(read()[0].thumb.as_ref(), Some(&cached));
+        assert!(!stale.exists());
+        let mut same_name = [old, read().pop().unwrap()];
+        same_name[1].thumb = None;
+        refresh_thumbs(&thumbs, &mut same_name);
+        assert!(same_name.iter().all(|clip| clip.thumb.as_ref() == Some(&cached)));
+        std::fs::write(&shot, b"different length").unwrap();
+        let new = read().pop().unwrap();
+        assert!(new.thumb.is_none() && !cached.exists());
+        let current = thumb(&thumbs, &new.path, new.modified, new.bytes);
+        std::fs::create_dir(&current).unwrap();
+        assert!(read()[0].thumb.is_none());
+        std::fs::remove_dir(&current).unwrap();
+        std::fs::write(&current, b"new").unwrap();
+        assert_eq!(read()[0].thumb.as_ref(), Some(&current));
+        std::fs::remove_file(shot).unwrap();
+        assert!(read().is_empty() && !current.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -735,7 +805,8 @@ mod tests {
         }
 
         let check = |present| {
-            let shown = list(&folder, std::slice::from_ref(&external), &Mutex::new(Marks::default()), &thumbs);
+            let shown =
+                list_and_prune(&folder, std::slice::from_ref(&external), &Mutex::new(Marks::default()), &thumbs);
             assert_eq!(shown.len(), 8);
             for item in shown {
                 let expected = (present && item.app == "Game").then_some(&icon);
@@ -803,7 +874,7 @@ mod tests {
         std::fs::write(game.join(format!("live.mp4{PART}")), b"open").unwrap();
 
         let locked = Mutex::new(marks);
-        let shown = list(&folder, &[], &locked, &thumbs);
+        let shown = list_and_prune(&folder, &[], &locked, &thumbs);
         let marks = locked.into_inner().unwrap();
         let mut cleanup = inventory(&folder, &[], &marks, false);
         newest_first(&mut cleanup);
@@ -1007,7 +1078,7 @@ mod tests {
         write(medal.join("notes.txt"), b"4");
         let thumbs = root.join("thumbs");
         let listed = |sources: &[PathBuf]| {
-            let mut names: Vec<_> = list(&folder, sources, &Mutex::new(Marks::default()), &thumbs)
+            let mut names: Vec<_> = list_and_prune(&folder, sources, &Mutex::new(Marks::default()), &thumbs)
                 .into_iter()
                 .map(|clip| (clip.name, clip.app, clip.source, clip.kind))
                 .collect();
