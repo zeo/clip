@@ -116,6 +116,17 @@ function Record-Idle([string]$Label, [string]$State) {
     $report | ConvertTo-Json -Depth 9 -Compress
 }
 
+# A left click at a point of the window's client area, in its CSS pixels at 100% scaling. winit
+# takes the pointer's place from the move, then the press and release.
+function Click-At([int]$X, [int]$Y) {
+    $main = [ClipWindow]::Main($app.Id)
+    $at = [IntPtr](($Y -shl 16) -bor $X)
+    if (![ClipWindow]::PostMessage($main, 0x200, [UIntPtr]::Zero, $at) -or
+        ![ClipWindow]::PostMessage($main, 0x201, [UIntPtr]::new([uint32]1), $at) -or
+        ![ClipWindow]::PostMessage($main, 0x202, [UIntPtr]::Zero, $at)) { throw 'Click failed' }
+    Start-Sleep -Milliseconds 500
+}
+
 # A rough picture of the window in the log, 120x40 cells: space and . dark, + mid, # bright,
 # @ strongly coloured (the screenshots' gradients are; clip's own chrome isn't).
 function Show-Screen {
@@ -296,6 +307,10 @@ try {
     if ($Shots) {
         Start-Sleep -Seconds 2
         Open-Clip
+        # screenshots show only on the Library's Screenshots and GIFs shelf: the rail's Library
+        # button, then that shelf in the side list (rows 28 px tall under the Games row)
+        Click-At 28 120
+        Click-At 150 200
         try {
             Wait-For 'stills of all six screenshots' {
                 @(Get-ChildItem -LiteralPath $thumbs -Filter '*-640.jpg' -File).Count -eq 6
@@ -309,6 +324,7 @@ try {
             if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 20 | ForEach-Object { Write-Host "log: $_" } }
             throw
         }
+        Show-Screen
         Record-Idle 'visible-with-shots' 'visible'
         Close-Clip
         Record-Idle 'closed-after-shots' 'tray'
