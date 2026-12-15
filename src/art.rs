@@ -54,22 +54,41 @@ pub fn remember(exe: &Path, dir: &Path) -> Result<(), String> {
     std::fs::write(file, id.map(|id| id.to_string()).unwrap_or_default()).map_err(|e| e.to_string())
 }
 
-/// The art already on disk.
+impl Art {
+    fn complete(&self) -> bool {
+        self.cover.is_some() && self.hero.is_some() && self.logo.is_some()
+    }
+}
+
+/// Look for all three images in a single directory walk, keeping the first
+/// recognized extension per kind just as separate lookups would.
 pub fn cached(dir: &Path, app: &str) -> Art {
-    let find = |kind: &str| {
-        std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).find(|path| {
-            path.file_stem().is_some_and(|stem| stem == kind)
-                && path
-                    .extension()
-                    .is_some_and(|ext| ["jpg", "png", "webp"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
-        })
-    };
-    Art { app: app.to_string(), cover: find("cover"), hero: find("hero"), logo: find("logo") }
+    let mut art = Art { app: app.to_string(), ..Art::default() };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let slot = match path.file_stem().and_then(|stem| stem.to_str()) {
+            Some("cover") => &mut art.cover,
+            Some("hero") => &mut art.hero,
+            Some("logo") => &mut art.logo,
+            _ => continue,
+        };
+        if slot.is_none()
+            && path
+                .extension()
+                .is_some_and(|ext| ["jpg", "png", "webp"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
+        {
+            *slot = Some(path);
+            if art.complete() {
+                break;
+            }
+        }
+    }
+    art
 }
 
 /// Whether some art is missing and worth asking for: never asked, asked long ago, or asked before there was a key.
 pub fn due(dir: &Path, art: &Art, key: &str) -> bool {
-    if art.cover.is_some() && art.hero.is_some() && art.logo.is_some() {
+    if art.complete() {
         return false;
     }
     let tried = dir.join("tried");
@@ -332,6 +351,32 @@ fn appid(exe: &Path, libraries: &[PathBuf]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_art_scan_ignores_partial_downloads_and_keeps_the_first_valid_path() {
+        let root = std::env::temp_dir().join(format!("clip-covers-{}", std::process::id()));
+        assert!(cached(&root, "Game").cover.is_none());
+        std::fs::create_dir(&root).unwrap();
+        for name in ["appid", "cover.part", "cover.png", "cover.jpg", "hero.WEBP", "logo.svg", "tried"] {
+            std::fs::write(root.join(name), b"").unwrap();
+        }
+        let first = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|path| path.ends_with("cover.png") || path.ends_with("cover.jpg"));
+        let partial = cached(&root, "Game");
+        assert_eq!(partial.cover, first);
+        assert_eq!(partial.hero, Some(root.join("hero.WEBP")));
+        assert!(partial.logo.is_none());
+        assert!(!due(&root, &partial, ""));
+        assert!(due(&root, &partial, "key"));
+        std::fs::write(root.join("logo.PNG"), b"").unwrap();
+        let complete = cached(&root, "Game");
+        assert_eq!(complete.logo, Some(root.join("logo.PNG")));
+        assert!(!due(&root, &complete, "key"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_steam_exe_finds_its_appid_through_the_library_manifests() {
