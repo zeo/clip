@@ -47,9 +47,21 @@
   const allStarred = $derived(picked.length > 0 && picked.every((clip) => clip.starred));
   const joinable = $derived(picked.length > 1 && picked.every((clip) => clip.kind === 'clip'));
   let joining = $state<number | null>(null);
-  const stop = $derived(clips.some((clip) => clip.path === focused) ? focused : (clips[0]?.path ?? null));
+  const stop = $derived(clips.find((clip) => clip.path === focused) ?? clips[0]);
+
+  // Only cards in the previous and current sessions need to react to
+  // a pointer move. Look up by path so regrouping keeps the same preview.
+  function hoveredIn(session: Clip[], path: string | null) {
+    return sessions.length === 1 || (path !== null && session.some((clip) => clip.path === path)) ? path : null;
+  }
 
   const when = (clip: Clip) => `${day(clip.modified)} ${at(clip.modified)}`;
+  function sessionTime(session: Clip[]) {
+    const newest = session[0];
+    const oldest = session[session.length - 1];
+    return when(oldest) + (newest !== oldest ? ' to ' + at(newest.modified) : '');
+  }
+
   // clips are stamped when saved, so they began their length earlier
   const start = (clip: Clip) => clip.modified - (clip.kind === 'clip' ? clip.seconds * 1000 : 0);
 
@@ -239,26 +251,25 @@
   onwheel={wheel}
 >
   {#each sessions as session, n (session[0].path)}
-    {@const newest = session[0]}
-    {@const oldest = session[session.length - 1]}
-    {@const span = `${day(oldest.modified)} ${at(oldest.modified)}${newest !== oldest ? ` to ${at(newest.modified)}` : ''}`}
+    {@const tab = !grouped || stop?.session === session[0].session ? stop?.path : undefined}
+    {@const preview = hoveredIn(session, hovered)}
     <section class="session" role={grouped ? 'group' : 'presentation'} aria-labelledby={grouped ? `${uid}-${n}` : undefined}>
       {#if grouped}
         <div class="session-head" id="{uid}-{n}">
-          {#if showApp}<span>{newest.app}</span>{/if}
-          <span class:session-when={showApp}>{span}</span>
+          {#if showApp}<span>{session[0].app}</span>{/if}
+          <span class:session-when={showApp}>{sessionTime(session)}</span>
           <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
         </div>
         {#if session.length > 1}
           {@const from = Math.min(...session.map(start))}
-          {@const whole = Math.max(newest.modified - from, 1)}
+          {@const whole = Math.max(session[0].modified - from, 1)}
           <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
           <div class="timeline" aria-hidden="true">
             {#each session as clip (clip.path)}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
               <span
                 class="timeline-clip"
-                class:on={hovered === clip.path}
+                class:on={preview === clip.path}
                 class:starred={clip.starred}
                 style:left="{((start(clip) - from) / whole) * 100}%"
                 style:width="{((clip.seconds * 1000) / whole) * 100}%"
@@ -281,7 +292,7 @@
             class:picked={selected.has(clip.path)}
             role="option"
             aria-selected={selected.has(clip.path)}
-            tabindex={clip.path === stop ? 0 : -1}
+            tabindex={clip.path === tab ? 0 : -1}
             data-path={clip.path}
             draggable="true"
             ondragstart={(e) => {
@@ -311,7 +322,7 @@
               </span>
               {#if !grouped}<span class="clip-sub">{showApp ? `${clip.app}, ` : ''}{when(clip)}</span>{/if}
             {/if}
-            <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && hovered === clip.path} />
+            <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && preview === clip.path} />
             {#if clip.starred}<span class="spoken">, starred</span>{/if}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <span
