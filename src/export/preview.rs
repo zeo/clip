@@ -166,7 +166,9 @@ impl<F: WaveFile> Wave<F> {
         } else {
             // A voice burst can start or end partway through a batch.
             // Skip long quiet edges, still writing the middle in one go.
-            let prefix = self.pending.chunks_exact(MAX_PAGE).take_while(|part| super::silent(part)).count() * MAX_PAGE;
+            let prefix =
+                self.pending.as_chunks::<MAX_PAGE>().0.iter().take_while(|part| super::silent(&part[..])).count()
+                    * MAX_PAGE;
             let suffix = self.pending.rchunks_exact(MAX_PAGE).take_while(|part| super::silent(part)).count() * MAX_PAGE;
             let first = if self.skipped != 0 || prefix >= MAX_PAGE * 4 { prefix } else { 0 };
             let last = self.pending.len() - if suffix >= MAX_PAGE * 4 { suffix } else { 0 };
