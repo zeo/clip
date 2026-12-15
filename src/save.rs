@@ -776,11 +776,21 @@ struct Sample {
     duration: u32,
 }
 
+struct Entry {
+    size: u32,
+    duration: u32,
+}
+
 // Clip writes no composition offsets, and audio packets are all sync samples.
 // Only build the optional columns when a fragment actually needs them.
 #[derive(Default)]
 struct Samples {
-    entries: Vec<Sample>,
+    entries: Vec<Entry>,
+    // Store one offset per contiguous chunk, not one per sample.
+    offsets: Vec<u64>,
+    // Only chunks with more than one sample need an explicit count.
+    counts: Vec<(u32, u32)>,
+    next: Option<u64>,
     composition: Vec<u32>,
     synced: Option<Vec<u32>>,
 }
@@ -800,7 +810,18 @@ impl Samples {
             (Some(synced), true) => synced.push(i as u32 + 1),
             _ => {}
         }
-        self.entries.push(sample);
+        let Sample { offset, size, duration } = sample;
+        if self.next != Some(offset) {
+            self.offsets.push(offset);
+        } else {
+            let chunk = self.offsets.len() as u32;
+            match self.counts.last_mut() {
+                Some((i, count)) if *i == chunk => *count += 1,
+                _ => self.counts.push((chunk, 2)),
+            }
+        }
+        self.next = offset.checked_add(u64::from(size));
+        self.entries.push(Entry { size, duration });
     }
 }
 
@@ -970,17 +991,17 @@ fn table(stsd: &[u8], track: &Samples) -> Vec<u8> {
         }
     }
 
-    let chunks = || samples.chunk_by(|a, b| a.offset + a.size as u64 == b.offset);
     let mut previous = None;
-    let changes = chunks().enumerate().filter_map(|(i, chunk)| {
-        let count = chunk.len() as u32;
-        (previous.replace(count) != Some(count)).then_some([i as u32 + 1, count, 1])
+    let mut counts = track.counts.iter().copied().peekable();
+    let changes = (1..=track.offsets.len() as u32).filter_map(|i| {
+        let count = counts.next_if(|&(chunk, _)| chunk == i).map_or(1, |(_, n)| n);
+        (previous.replace(count) != Some(count)).then_some([i, count, 1])
     });
     rows(&mut stbl, b"stsc", 0, changes);
-    if chunks().next_back().is_some_and(|last| last[0].offset > u32::MAX as u64) {
-        rows(&mut stbl, b"co64", 0, chunks().map(|c| [(c[0].offset >> 32) as u32, c[0].offset as u32]));
+    if track.offsets.last().is_some_and(|&last| last > u32::MAX as u64) {
+        rows(&mut stbl, b"co64", 0, track.offsets.iter().map(|&at| [(at >> 32) as u32, at as u32]));
     } else {
-        rows(&mut stbl, b"stco", 0, chunks().map(|c| [c[0].offset as u32]));
+        rows(&mut stbl, b"stco", 0, track.offsets.iter().map(|&at| [at as u32]));
     }
     stbl
 }
@@ -1808,6 +1829,20 @@ mod tests {
         };
         assert_eq!(words(b"ctts"), [3, 3, 0, 1, 9, 1, 0]);
         assert_eq!(words(b"stss"), [4, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn sample_table_stores_one_offset_per_run_and_counts_only_longer_runs() {
+        let mut samples = Samples::default();
+        for offset in [0, 5, 10, 11, 12, 20, 21, 22, 30, 40, 41] {
+            samples.push(Sample { offset, size: 1, duration: 10 }, 0, true);
+        }
+        assert_eq!(samples.offsets, [0, 5, 10, 20, 30, 40]);
+        assert_eq!(samples.counts, [(3, 3), (4, 3), (6, 2)]);
+        let stbl = table(b"desc", &samples);
+        let chunks = child(&stbl, &[b"stsc"]).unwrap();
+        let words: Vec<_> = chunks[4..].as_chunks::<4>().0.iter().map(|&w| u32::from_be_bytes(w)).collect();
+        assert_eq!(words, [4, 1, 1, 1, 3, 3, 1, 5, 1, 1, 6, 2, 1]);
     }
 
     #[test]
