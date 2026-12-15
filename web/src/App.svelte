@@ -12,7 +12,7 @@
   import Icon from './Icon.svelte';
   import Preferences from './Preferences.svelte';
   import Tour from './Tour.svelte';
-  import { ACTIONS, choose, chord, does, games, GB, length, quality, reconcile, sentence, shelfCounts, size, withEdits, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
+  import { ACTIONS, chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, size, withEdits, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
@@ -72,7 +72,8 @@
   }
   const listed = $derived(games(clips));
   const show = $derived(game || shelf === 'games' ? 'all' : shelf);
-  const shown = $derived(choose(clips, { ...query, sort: view.sort, show }));
+  const searchLibrary = $derived(librarySearch(clips, show, view.sort));
+  const shown = $derived(searchLibrary(query.search));
   const side = $derived(area === 'home' ? 'home' : 'library');
   const sided = $derived(!current && view.side[side]);
   const covers = $derived(area === 'library' && !game && shelf === 'games');

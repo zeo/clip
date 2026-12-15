@@ -12,7 +12,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, librarySearch, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -273,6 +273,49 @@ test('Counting shelves visits each timestamp once', () => {
   }));
   assert.equal(shelfCounts(clips).all, clips.length);
   assert.equal(reads, clips.length);
+});
+
+test('Narrowed search preserves each shelf and sort across typing, backspacing and pastes', () => {
+  const now = Date.now();
+  const clips = ['Round 10', 'Round 2', 'Round 2', '2026-07-14 08-03-19 Goal', 'İstanbul', 'Again'].map((name, i) => ({
+    ...clip(name, now - 1000 * i),
+    starred: i % 2 === 0, seconds: i % 3, bytes: 6 - i, kind: i === 5 ? 'image' : 'clip'
+  }));
+  for (const show of ['all', 'images', 'week', 'starred', 'today']) {
+    for (const sort of ['newest', 'oldest', 'name', 'largest', 'longest', 'game']) {
+      const search = librarySearch(clips, show, sort);
+      for (const text of ['', 'r', 'RO', 'round', 'Round 2', 'round 20', 'round', '2', '10', 'goal', 'goal game', 'i', 'İs', '  ', 'again']) {
+        assert.deepEqual(search(text), choose(clips, { show, sort, search: text }));
+      }
+    }
+  }
+});
+
+test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const first = clip('round', now);
+  const old = clip('round', now - 7 * 864e5);
+  const search = librarySearch([first, old], 'week', 'newest');
+  assert.deepEqual(search('r'), [first, old]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(search('ro'), [first]);
+  t.mock.timers.setTime(now);
+  assert.deepEqual(search('rou'), [first, old]);
+});
+
+test('Additional search letters only revisit matches and a new snapshot starts fresh', () => {
+  let reads = 0;
+  const skipped = { ...clip('else'), get name() { reads++; return 'else'; } };
+  const hit = clip('round');
+  const search = librarySearch([skipped, hit], 'all', 'newest');
+  assert.deepEqual(search('r'), [hit]);
+  reads = 0;
+  assert.deepEqual(search('ro'), [hit]);
+  assert.equal(reads, 0);
+  assert.deepEqual(search('other'), []);
+  assert.ok(reads > 0);
+  assert.deepEqual(librarySearch([hit], 'all', 'newest')('round'), [hit]);
 });
 
 test('Name uses the displayed title, numeric runs, local collation, and stable ties', () => {

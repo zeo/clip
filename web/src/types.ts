@@ -319,15 +319,38 @@ export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], numbe
   return counts;
 }
 
-export function choose(clips: readonly Clip[], query: Query): Clip[] {
-  const since = shelfStarts()[query.show];
+function matches(clip: Clip, words: string): boolean {
+  return !words || `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words);
+}
+
+// The window creates a fresh search on every new snapshot, shelf or sort.
+// A longer phrase can only remove matches, so keep the previous result (not
+// a second index of titles) and preserve its order. A wider date window needs
+// the full shelf again, for instance if the system clock moves backwards.
+export function librarySearch(clips: readonly Clip[], show: Query['show'], sort: Query['sort']) {
+  let previous: Clip[] | undefined;
+  let phrase = '';
+  let cutoff = 0;
+  return (search: string): Clip[] => {
+    const words = search.trim().toLowerCase();
+    const since = shelfStarts()[show];
+    previous = previous && since >= cutoff && words.includes(phrase)
+      ? previous.filter((clip) => clip.modified >= since && matches(clip, words))
+      : choose(clips, { show, sort, search }, since);
+    phrase = words;
+    cutoff = since;
+    return previous;
+  };
+}
+
+export function choose(clips: readonly Clip[], query: Query, since = shelfStarts()[query.show]): Clip[] {
   const words = query.search.trim().toLowerCase();
   const kept = clips.filter(
     (clip) =>
       clip.modified >= since &&
       (clip.kind === 'image') === (query.show === 'images') &&
       (query.show !== 'starred' || clip.starred) &&
-      (!words || `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words))
+      matches(clip, words)
   );
   if (query.sort === 'name' && kept.length > 1) {
     // Match the displayed name, including numeric runs in labels like "Round 10".
