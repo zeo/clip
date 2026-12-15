@@ -31,6 +31,17 @@
     return await invoke<string>('save_thumb', jpeg, { headers: { clip: encodeURIComponent(path) } });
   }
 
+  // A detached hover player can hold its decoder until garbage collection.
+  // Stop loading and discard its buffered frames as soon as the preview ends.
+  function preview(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        node.removeAttribute('src');
+        node.load();
+      }
+    };
+  }
+
   async function grab(path: string, task: StillTask): Promise<string> {
     const video = document.createElement('video');
     // the asset protocol answers with this window's origin, so the canvas stays readable
@@ -90,7 +101,7 @@
   {#if near && shown}<img src={fileSrc(shown)} alt="" draggable="false" />{:else if failed}<span class="thumb-none">No preview</span>{/if}
   {#if near && live && clip.kind === 'clip'}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video src={fileSrc(clip.path)} autoplay muted loop></video>
+    <video use:preview src={fileSrc(clip.path)} autoplay muted loop></video>
   {/if}
   {#if badge && clip.seconds > 0}<span class="duration mono">{clock(clip.seconds)}</span>{:else if badge && clip.path.toLowerCase().endsWith('.gif')}<span class="duration mono">GIF</span>{/if}
 </div>
