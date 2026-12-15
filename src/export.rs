@@ -24,24 +24,12 @@ pub mod preview;
 /// Every audio track of a clip as 16 bit stereo pcm at `RATE` from the clip's start, with its name.
 pub fn tracks(path: &Path) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
     let mut all = Vec::new();
-    read_tracks(path, None, &[], |name, pcm| {
+    walk_tracks(path, &[], |reader, stream, name, _| {
+        let pcm = decode(reader, stream).map_err(unreadable)?;
         all.push((name, pcm));
         Ok(())
     })?;
     Ok(all)
-}
-
-fn read_tracks(
-    path: &Path,
-    spans: Option<&[(i64, i64)]>,
-    tracks: &[usize],
-    mut each: impl FnMut(String, Vec<u8>) -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
-    walk_tracks(path, tracks, |reader, stream, name, selected| {
-        let keep = spans.map(|cuts| if selected { cuts } else { &[] });
-        let pcm = decode(reader, stream, keep).map_err(unreadable)?;
-        each(name, pcm)
-    })
 }
 
 fn unreadable(e: windows::core::Error) -> String {
@@ -71,10 +59,7 @@ fn walk_tracks(
     Ok(())
 }
 
-fn decode(reader: &IMFSourceReader, stream: u32, spans: Option<&[(i64, i64)]>) -> Result<Vec<u8>> {
-    if let Some(spans) = spans {
-        return kept_samples(spans, |put| each_sample(reader, stream, put));
-    }
+fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
     let mut pcm = Vec::new();
     each_sample(reader, stream, |time, data| {
         let at = (time.max(0) * RATE as i64 / SECOND) as usize * BLOCK;
@@ -96,9 +81,9 @@ fn silent(data: &[u8]) -> bool {
     data.chunks(AUDIO_CHUNK).all(|part| part == &SILENCE[..part.len()])
 }
 
-/// Keep the cut as packets arrive. The silent tail of each lane stays implicit,
-/// even if a muted microphone delivers actual packets of zeros.
-fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>) -> Result<Vec<u8>> {
+/// Keep the cut as packets arrive. A muted microphone can resume at
+/// any point without allocating PCM for the silence before it.
+fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>) -> Result<Cut> {
     let mut length = 0;
     let mut cuts = Vec::with_capacity(spans.len());
     for &(first, span) in spans {
@@ -109,7 +94,7 @@ fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8
     // Output offsets preserve the requested order, even when cuts overlap or repeat.
     cuts.sort_unstable();
     let mut pending = cuts.as_slice();
-    let mut kept = Vec::new();
+    let mut kept = Cut { pages: Vec::new(), length };
     let mut end = 0;
     read(&mut |time, data| {
         let start = end.max(pcm_bytes(time.max(0)));
@@ -120,26 +105,7 @@ fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8
         for &(from, to, out) in pending.iter().take_while(|&&(from, _, _)| from < end) {
             let (lo, hi) = (start.max(from), end.min(to));
             if lo < hi {
-                let part = &data[lo - start..hi - start];
-                // Output ranges don't overlap. Later sound fills any gap with
-                // zeros; without it we can leave the rest of the track absent.
-                if silent(part) {
-                    continue;
-                }
-                let dest = out + (lo - from)..out + (hi - from);
-                // The video already fixed the cut length. Limit the last growth
-                // without reserving the whole track before it has decoded.
-                if dest.end > kept.capacity() && kept.capacity() > length / 2 {
-                    kept.reserve_exact(length - kept.len());
-                }
-                if kept.len() == dest.start {
-                    kept.extend_from_slice(part);
-                } else {
-                    if kept.len() < dest.end {
-                        kept.resize(dest.end, 0);
-                    }
-                    kept[dest].copy_from_slice(part);
-                }
+                kept.write(out + (lo - from), &data[lo - start..hi - start]);
             }
         }
     })?;
@@ -331,17 +297,19 @@ pub fn trim(
     let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
     let mut all = Vec::new();
     if !tracks.is_empty() {
-        read_tracks(source, Some(&spans), tracks, |name, pcm| {
+        walk_tracks(source, tracks, |reader, stream, name, selected| {
+            let cuts = if selected { spans.as_slice() } else { &[] };
+            let pcm = kept_samples(cuts, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
             all.push((name, pcm));
             Ok(())
         })?;
         for &i in tracks {
-            pad_chunk(&mut all[i].1, length);
+            all[i].1.pad();
         }
     }
     let combine = mix && tracks.len() > 1;
     let audio: Result<Vec<_>> = if combine {
-        let parts: Vec<_> = tracks.iter().map(|&i| all[i].1.as_slice()).collect();
+        let parts: Vec<_> = tracks.iter().map(|&i| &all[i].1).collect();
         aac(&parts, length, aac_rate).map(|packets| vec![packets])
     } else {
         tracks.iter().map(|&i| aac(&[&all[i].1], length, aac_rate)).collect()
@@ -395,14 +363,51 @@ fn append_span(lane: &mut Vec<u8>, pcm: &[u8], (first, length): (i64, i64)) {
     lane.resize(end, 0);
 }
 
-// Thirty whole 100 ms encoder chunks per page. Never grow a whole lane by
-// copying earlier clips; a page with no samples doesn't need any PCM storage.
-const JOIN_BLOCK: usize = 30 * AUDIO_CHUNK;
+// Keep whole 100 ms encoder chunks together. Cuts use shorter pages
+// to skip gaps between bursts of voice; joins append longer stretches.
 const AUDIO_CHUNK: usize = RATE as usize / 10 * BLOCK;
+const JOIN_BLOCK: usize = 30 * AUDIO_CHUNK;
 
-struct Joined {
+#[derive(Debug)]
+struct Pages<const N: usize> {
     pages: Vec<Vec<u8>>,
     length: usize,
+}
+
+type Cut = Pages<AUDIO_CHUNK>;
+type Joined = Pages<JOIN_BLOCK>;
+
+impl<const N: usize> Pages<N> {
+    fn write(&mut self, mut at: usize, mut data: &[u8]) {
+        while !data.is_empty() {
+            let index = at / N;
+            let offset = at % N;
+            let (part, rest) = data.split_at(data.len().min(N - offset));
+            data = rest;
+            at += part.len();
+            // The output ranges never overlap. Missing bytes already mean zero.
+            if silent(part) {
+                continue;
+            }
+            if self.pages.len() <= index {
+                self.pages.resize_with(index + 1, Vec::new);
+            }
+            let page = &mut self.pages[index];
+            if page.is_empty() {
+                page.reserve_exact(N.min(self.length - index * N));
+            }
+            if page.len() == offset {
+                page.extend_from_slice(part);
+            } else {
+                // Out-of-order cuts can fill an earlier gap on the same page.
+                let end = offset + part.len();
+                if page.len() < end {
+                    page.resize(end, 0);
+                }
+                page[offset..end].copy_from_slice(part);
+            }
+        }
+    }
 }
 
 impl Joined {
@@ -425,30 +430,6 @@ impl Joined {
                 self.write(base + (lo - from), &data[lo - start..hi - start]);
             }
         })
-    }
-
-    fn write(&mut self, mut at: usize, mut data: &[u8]) {
-        while !data.is_empty() {
-            let index = at / JOIN_BLOCK;
-            let offset = at % JOIN_BLOCK;
-            let (part, rest) = data.split_at(data.len().min(JOIN_BLOCK - offset));
-            data = rest;
-            at += part.len();
-            if self.pages.len() <= index {
-                // In-order writes: until a page has sound, leaving it absent
-                // already represents silence, even across a clip boundary.
-                if silent(part) {
-                    continue;
-                }
-                self.pages.resize_with(index + 1, Vec::new);
-            }
-            let page = &mut self.pages[index];
-            if page.is_empty() {
-                page.reserve_exact(JOIN_BLOCK.min(self.length - index * JOIN_BLOCK));
-            }
-            page.resize(offset, 0);
-            page.extend_from_slice(part);
-        }
     }
 
     fn chunks(self, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
@@ -583,7 +564,7 @@ pub fn picture(media: &IMFMediaType) -> Result<(u32, u32)> {
 
 /// Feed one tenth of a second at a time to the encoder. A single track can be
 /// borrowed directly. For a mix, clamp only after adding every track.
-fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+fn audio_chunks(parts: &[&[u8]], mixed: &mut Vec<u8>, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
     fn clamped(value: i32) -> [u8; 2] {
         (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()
     }
@@ -629,52 +610,49 @@ fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) 
 
     let common = parts.iter().map(|part| part.len()).min().unwrap_or(0);
     let length = parts.iter().map(|part| part.len() / 2 * 2).max().unwrap_or(0);
-    let mut mixed = Vec::new();
     for at in (0..length).step_by(chunk) {
         let end = (at + chunk).min(length);
         mixed.resize(end - at, 0);
         match parts {
-            [a, b] if end <= common => direct([a, b], at, &mut mixed),
-            [a, b, c] if end <= common => direct([a, b, c], at, &mut mixed),
-            [a, b, c, d] if end <= common => direct([a, b, c, d], at, &mut mixed),
-            _ => general(parts, at, &mut mixed),
+            [a, b] if end <= common => direct([a, b], at, mixed),
+            [a, b, c] if end <= common => direct([a, b, c], at, mixed),
+            [a, b, c, d] if end <= common => direct([a, b, c, d], at, mixed),
+            _ => general(parts, at, mixed),
         }
-        put(pts(at), &mixed)?;
+        put(pts(at), mixed)?;
     }
     Ok(())
 }
 
-// Complete at most one encoder chunk, not the whole remaining cut.
-// Every shorter lane then ends exactly at a chunk boundary.
-fn pad_chunk(pcm: &mut Vec<u8>, length: usize) {
-    let end = pcm.len().next_multiple_of(AUDIO_CHUNK).min(length);
-    pcm.reserve_exact(end - pcm.len());
-    pcm.resize(end, 0);
+impl Cut {
+    fn pad(&mut self) {
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if !page.is_empty() {
+                page.resize(AUDIO_CHUNK.min(self.length - i * AUDIO_CHUNK), 0);
+            }
+        }
+    }
 }
 
-/// Mix only lanes still carrying samples. Once all have ended, feed the
-/// remaining timestamped chunks from the shared silence buffer.
-fn cut_chunks(parts: &[&[u8]], length: usize, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
-    if parts.iter().all(|p| p.len() == length) && !parts.is_empty() {
-        return audio_chunks(parts, put);
-    }
-    let pts = |at: usize| (at / BLOCK) as i64 * SECOND / RATE as i64;
-    let mut at = 0;
-    let mut active = Vec::new();
-    while let Some(end) = parts.iter().map(|p| p.len()).filter(|&n| n > at).min() {
+/// Mix only lanes carrying samples on this page. Keep feeding the
+/// encoder timestamped 100 ms chunks even when every lane is silent.
+fn cut_chunks(parts: &[&Cut], length: usize, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+    let mut active = Vec::with_capacity(parts.len());
+    let mut mixed = Vec::new();
+    for (i, start) in (0..length).step_by(AUDIO_CHUNK).enumerate() {
+        let pts = (start / BLOCK) as i64 * SECOND / RATE as i64;
         active.clear();
-        active.extend(parts.iter().filter_map(|p| p.get(at..end)));
-        let base = pts(at);
-        audio_chunks(&active, |time, data| put(base + time, data))?;
-        at = end;
-    }
-    for start in (at..length).step_by(AUDIO_CHUNK) {
-        put(pts(start), &SILENCE[..AUDIO_CHUNK.min(length - start)])?;
+        active.extend(parts.iter().filter_map(|p| p.pages.get(i)).filter(|p| !p.is_empty()).map(Vec::as_slice));
+        match active.as_slice() {
+            [] => put(pts, &SILENCE[..AUDIO_CHUNK.min(length - start)])?,
+            [pcm] => put(pts, pcm)?,
+            _ => audio_chunks(&active, &mut mixed, |_, data| put(pts, data))?,
+        }
     }
     Ok(())
 }
 
-fn aac(parts: &[&[u8]], length: usize, bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
+fn aac(parts: &[&Cut], length: usize, bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
     encode_audio(bytes_per_second, |put| cut_chunks(parts, length, put))
 }
 
@@ -1036,9 +1014,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(kept.len(), pcm_bytes(9 * span));
-        assert!(kept.iter().all(|&b| b == 42));
-        assert!(kept.capacity() < 10 * pcm_bytes(span));
+        assert_eq!(kept.pages.iter().map(Vec::len).sum::<usize>(), pcm_bytes(9 * span));
+        assert!(kept.pages.iter().flatten().all(|&b| b == 42));
+        assert!(kept.pages.iter().map(Vec::capacity).sum::<usize>() < 10 * pcm_bytes(span));
 
         // Don't preallocate an entire long cut for a short or failed decode.
         let short = kept_samples(&[(0, 60 * SECOND)], |put| {
@@ -1046,8 +1024,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(short.len(), 1024);
-        assert!(short.capacity() < pcm_bytes(SECOND));
+        assert_eq!(short.pages[0].len(), 1024);
+        assert!(short.pages.iter().map(Vec::capacity).sum::<usize>() < pcm_bytes(SECOND));
     }
 
     #[test]
@@ -1062,17 +1040,45 @@ mod tests {
         })
         .unwrap();
         let full = [&[1; BLOCK * 3][..], &[2; BLOCK * 2], &[0; BLOCK * 2], &[3; BLOCK * 2]].concat();
-        kept.resize(cuts.iter().map(|&(_, span)| pcm_bytes(span)).sum(), 0);
+        kept.pad();
         let mut expected = Vec::new();
         for span in cuts {
             append_span(&mut expected, &full, span);
         }
-        assert_eq!(kept, expected);
+        assert_eq!(kept.pages.concat(), expected);
         let late = kept_samples(&[(0, frame(1))], |put| {
             put(0, &[1; BLOCK * 3]);
             Err(E_FAIL.into())
         });
         assert_eq!(late.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
+    fn speech_after_a_long_gap_keeps_only_the_pages_with_sound() {
+        let mut voice = kept_samples(&[(0, 60 * SECOND)], |put| {
+            put(0, &[1; BLOCK]);
+            put(59 * SECOND, &[2; BLOCK]);
+            Ok(())
+        })
+        .unwrap();
+        voice.pad();
+        assert_eq!(voice.pages.iter().map(Vec::capacity).sum::<usize>(), 2 * AUDIO_CHUNK);
+        let mut chunks = 0;
+        cut_chunks(&[&voice], voice.length, |pts, data| {
+            assert_eq!(pts, chunks * SECOND / 10);
+            let value = match chunks {
+                0 => 1,
+                590 => 2,
+                _ => 0,
+            };
+            assert_eq!(data.len(), AUDIO_CHUNK);
+            assert_eq!(&data[..BLOCK], &[value; BLOCK]);
+            assert!(silent(&data[BLOCK..]));
+            chunks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chunks, 600);
     }
 
     #[test]
@@ -1086,9 +1092,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(silent.capacity(), 0);
+        assert_eq!(silent.pages.capacity(), 0);
         let length = 2 * AUDIO_CHUNK + BLOCK;
-        for parts in [&[&silent[..]][..], &[&silent[..], &silent[..]][..]] {
+        for parts in [&[&silent][..], &[&silent, &silent][..]] {
             let mut chunks = 0;
             cut_chunks(parts, length, |pts, data| {
                 assert_eq!(pts, chunks * SECOND / 10);
@@ -1116,20 +1122,24 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(lane.len(), BLOCK);
-        pad_chunk(&mut lane, length);
-        assert_eq!(lane.len(), AUDIO_CHUNK);
-        let other = vec![3; 2 * AUDIO_CHUNK];
+        assert_eq!(lane.pages[0].len(), BLOCK);
+        lane.pad();
+        assert_eq!(lane.pages.len(), 1);
+        assert_eq!(lane.pages[0].len(), AUDIO_CHUNK);
+        let mute = Cut { pages: Vec::new(), length };
+        let mut other = Cut { pages: Vec::new(), length };
+        other.write(0, &vec![3; 2 * AUDIO_CHUNK]);
+        other.pad();
         let mut chunks = 0;
-        cut_chunks(&[&lane, &[], &other], length, |pts, data| {
+        cut_chunks(&[&lane, &mute, &other], length, |pts, data| {
             assert_eq!(pts, chunks * SECOND / 10);
             assert_eq!(data.len(), if chunks == 5 { AUDIO_CHUNK / 10 } else { AUDIO_CHUNK });
             match chunks {
                 0 => {
                     assert_eq!(&data[..BLOCK], &[20; BLOCK]);
-                    assert_eq!(&data[BLOCK..], &other[BLOCK..AUDIO_CHUNK]);
+                    assert_eq!(&data[BLOCK..], &other.pages[0][BLOCK..AUDIO_CHUNK]);
                 }
-                1 => assert_eq!(data, &other[..AUDIO_CHUNK]),
+                1 => assert_eq!(data, &other.pages[1][..AUDIO_CHUNK]),
                 _ => assert!(silent(data)),
             }
             chunks += 1;
@@ -1156,7 +1166,7 @@ mod tests {
     fn silence_before_sound_preserves_cut_order_and_does_not_change_the_mix() {
         let step = SECOND / 10;
         let cuts = [(step, step), (0, 2 * step), (step, step)];
-        let lane = kept_samples(&cuts, |put| {
+        let mut lane = kept_samples(&cuts, |put| {
             put(0, &vec![0; AUDIO_CHUNK]);
             put(step, &vec![31; AUDIO_CHUNK]);
             Ok(())
@@ -1164,9 +1174,10 @@ mod tests {
         .unwrap();
         let mut expected = vec![31; AUDIO_CHUNK * 4];
         expected[AUDIO_CHUNK..2 * AUDIO_CHUNK].fill(0);
-        assert_eq!(lane, expected);
+        lane.pad();
+        let mute = Cut { pages: Vec::new(), length: lane.length };
         let mut mixed = Vec::new();
-        cut_chunks(&[&[], &lane, &[]], lane.len(), |_, part| {
+        cut_chunks(&[&mute, &lane, &mute], lane.length, |_, part| {
             mixed.extend_from_slice(part);
             Ok(())
         })
@@ -1178,7 +1189,7 @@ mod tests {
     fn a_mix_adds_the_tracks_and_clamps() {
         let pcm = |samples: &[i16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
         let mut mixed = Vec::new();
-        audio_chunks(&[&pcm(&[100, 30000, -30000]), &pcm(&[-50, 30000])], |_, part| {
+        audio_chunks(&[&pcm(&[100, 30000, -30000]), &pcm(&[-50, 30000])], &mut Vec::new(), |_, part| {
             mixed.extend_from_slice(part);
             Ok(())
         })
@@ -1198,7 +1209,7 @@ mod tests {
         a[chunk..chunk + 2].copy_from_slice(&i16::MIN.to_le_bytes());
         b[chunk..chunk + 2].copy_from_slice(&(-1i16).to_le_bytes());
         let mut calls = Vec::new();
-        audio_chunks(&[&a, &b, &c], |pts, data| {
+        audio_chunks(&[&a, &b, &c], &mut Vec::new(), |pts, data| {
             calls.push((pts, data.to_vec()));
             Ok(())
         })
@@ -1220,7 +1231,7 @@ mod tests {
         let three = stereo(32000, -32000);
         for (n, first, second) in [(2, &clipped, &clipped), (3, &three, &three), (4, &stereo(1000, -1000), &three)] {
             let mut calls = 0;
-            let result = audio_chunks(&parts[..n], |pts, bytes| {
+            let result = audio_chunks(&parts[..n], &mut Vec::new(), |pts, bytes| {
                 calls += 1;
                 let expected = if calls == 1 { first } else { second };
                 assert_eq!(pts, (calls - 1) * SECOND / 10);
@@ -1240,7 +1251,7 @@ mod tests {
     fn audio_chunks_borrow_unmixed_pcm_and_stop_on_encoder_error() {
         let pcm = vec![1; RATE as usize * BLOCK];
         let mut count = 0;
-        let result = audio_chunks(&[&pcm], |pts, data| {
+        let result = audio_chunks(&[&pcm], &mut Vec::new(), |pts, data| {
             count += 1;
             assert_eq!(pts, 0);
             assert_eq!(data.as_ptr(), pcm.as_ptr());
