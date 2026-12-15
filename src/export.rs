@@ -254,6 +254,24 @@ pub struct Job<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
+impl Job<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        if self.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+
+    fn audio<T>(&self, result: Result<T>) -> std::result::Result<T, String> {
+        self.check()?;
+        result.map_err(|e| format!("can't encode the audio: {}", e.message()))
+    }
+}
+
 /// Writes the `ranges` of `source`, in seconds and in order, one after another to `out`, re-encoded
 /// on the gpu so each cut lands on the exact frames asked for. Only the audio `tracks` listed are
 /// kept, summed into one when `mix`.
@@ -267,6 +285,7 @@ pub fn trim(
     mix: bool,
     job: &Job,
 ) -> std::result::Result<(), String> {
+    job.check()?;
     let probe = crate::save::probe(source).map_err(|e| format!("can't read the clip: {e}"))?;
     let whole = matches!(ranges, [(start, end)] if *start <= 0.05 && *end >= probe.seconds - 0.05)
         && tracks.len() == probe.tracks.len();
@@ -274,7 +293,7 @@ pub fn trim(
     if whole && probe.tracks.len() <= 1 && job.portrait.is_none() && job.fit.is_some_and(|budget| bytes <= budget) {
         // it already fits, and encoding it again would only lose detail
         std::fs::copy(source, out).map_err(|e| format!("can't copy the clip: {e}"))?;
-        return Ok(());
+        return job.check();
     }
     let streams = if mix { tracks.len().min(1) } else { tracks.len() } as u64;
     // aiming a little under covers encoder overshoot and sites that count a megabyte as 2^20
@@ -295,6 +314,7 @@ pub fn trim(
     let ticks: Vec<(i64, i64)> =
         ranges.iter().map(|(start, end)| ((start * SECOND as f64) as i64, (end * SECOND as f64) as i64)).collect();
     let video_of = |target| {
+        job.check()?;
         trim_video(&[(source, &ticks)], target, job).map_err(|e| {
             if e.code() == E_ABORT {
                 CANCELLED.to_string()
@@ -307,6 +327,9 @@ pub fn trim(
     if video.is_empty() {
         return Err("there are no frames between the start and the end".into());
     }
+    // The last video frame need not be the end of the job. A cancelled
+    // audio pass must not return success to the caller replacing the source.
+    job.check()?;
     // A muted export needs no PCM, even when the source has hours of audio.
     let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
     let mut all = Vec::new();
@@ -316,6 +339,7 @@ pub fn trim(
     let mut audio: Result<Vec<_>> = Ok(Vec::new());
     if !tracks.is_empty() {
         walk_tracks(source, tracks, |reader, stream, name, selected| {
+            job.check()?;
             let cuts = if selected && audio.is_ok() { spans.as_slice() } else { &[] };
             if wide && selected {
                 let lane = all.len();
@@ -325,25 +349,27 @@ pub fn trim(
                 return Ok(());
             }
             let mut pcm = kept_samples(cuts, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
+            job.check()?;
             pcm.pad();
             all.push((name, pcm));
             if selected && !combine {
                 // Don't retain decoded PCM while reading the next lane. Defer
                 // encoder errors until all streams have passed the read checks.
                 encode_ready(&mut audio, tracks, all.len(), |index| {
-                    encode_audio(aac_rate, |put| separate_chunks(&mut all, tracks, index, put))
+                    encode_audio(job, aac_rate, |put| separate_chunks(&mut all, tracks, index, put))
                 });
             }
             Ok(())
         })?;
     }
+    job.check()?;
     if wide {
-        audio = encode_audio(aac_rate, |put| sum.chunks(put)).map(|packets| vec![packets]);
+        audio = encode_audio(job, aac_rate, |put| sum.chunks(put)).map(|packets| vec![packets]);
     } else if combine {
         let parts: Vec<_> = tracks.iter().map(|&i| &all[i].1).collect();
-        audio = aac(&parts, length, aac_rate).map(|packets| vec![packets]);
+        audio = encode_audio(job, aac_rate, |put| cut_chunks(&parts, length, put)).map(|packets| vec![packets]);
     }
-    let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
+    let audio = job.audio(audio)?;
     // Only keep the names through muxing and any video retries, not the decoded PCM.
     let labels: Vec<_> = all.into_iter().map(|(name, _)| name).collect();
     let chosen: Vec<_> = tracks.iter().map(|&i| labels[i].as_str()).collect();
@@ -356,8 +382,10 @@ pub fn trim(
     };
     let mastering = probe.mastering.filter(|_| format.codec == Codec::Hdr10);
     let write = |video: &[Arc<Packet>], format| {
+        job.check()?;
         crate::save::write_mp4(out, video, format, &audio, &names, mastering)
-            .map_err(|e| format!("can't write {}: {}", out.display(), e.message()))
+            .map_err(|e| format!("can't write {}: {}", out.display(), e.message()))?;
+        job.check()
     };
     write(&video, format)?;
     if let (Some(budget), Some(goal)) = (job.fit, goal) {
@@ -486,6 +514,7 @@ impl<const N: usize> Pages<N> {
 /// gpu. Tracks go together by name, silent where a clip has none of that name. Returns where each
 /// clip starts in the joined one, in seconds.
 pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result::Result<Vec<f64>, String> {
+    job.check()?;
     let ends: Vec<[(i64, i64); 1]> = clips
         .iter()
         .map(|clip| match crate::save::probe(clip) {
@@ -505,8 +534,10 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
     let mut lanes: Vec<(String, Joined)> = Vec::new();
     let mut base = 0;
     for (clip, span) in clips.iter().zip(&spans) {
+        job.check()?;
         let mut taken = Vec::new();
         walk_tracks(clip, &[], |reader, stream, name, _| {
+            job.check()?;
             let lane = lanes.iter().enumerate().position(|(i, (named, _))| *named == name && !taken.contains(&i));
             let lane = lane.unwrap_or_else(|| {
                 lanes.push((name, Joined { pages: Vec::new(), length }));
@@ -522,16 +553,18 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
     let mut audio = Vec::with_capacity(lanes.len());
     let mut labels = Vec::with_capacity(lanes.len());
     for (name, lane) in lanes {
-        let packets = encode_audio(AAC_BYTES_PER_SECOND, |put| lane.chunks(put))
-            .map_err(|e| format!("can't encode the audio: {}", e.message()))?;
+        job.check()?;
+        let packets = job.audio(encode_audio(job, AAC_BYTES_PER_SECOND, |put| lane.chunks(put)))?;
         audio.push(packets);
         labels.push(name);
     }
+    job.check()?;
     let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let mastering =
         crate::save::probe(&clips[0]).ok().and_then(|probe| probe.mastering).filter(|_| format.codec == Codec::Hdr10);
     crate::save::write_mp4(out, &video, format, &audio, &names, mastering)
         .map_err(|e| format!("can't write {}: {}", out.display(), e.message()))?;
+    job.check()?;
     let starts = spans.iter().scan(0, |at, &(_, kept)| Some(std::mem::replace(at, *at + kept) as f64 / SECOND as f64));
     Ok(starts.collect())
 }
@@ -804,17 +837,17 @@ fn separate_chunks(
     }
 }
 
-fn aac(parts: &[&Cut], length: usize, bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
-    encode_audio(bytes_per_second, |put| cut_chunks(parts, length, put))
-}
-
 fn encode_audio(
+    job: &Job,
     bytes_per_second: u32,
     read: impl FnOnce(&mut dyn FnMut(i64, &[u8]) -> Result<()>) -> Result<()>,
 ) -> Result<Vec<Arc<Packet>>> {
     let mut encoder = Aac::at(bytes_per_second)?;
     let mut packets = Vec::new();
     read(&mut |pts, part| {
+        if job.cancelled() {
+            return Err(E_ABORT.into());
+        }
         packets.extend(encoder.encode(pts, part)?);
         Ok(())
     })?;
@@ -946,7 +979,7 @@ fn trim_video(
                 reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start))?;
                 let (mut first, began) = (None, kept);
                 loop {
-                    if job.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                    if job.cancelled() {
                         return Err(windows::core::Error::from(E_ABORT));
                     }
                     let (mut flags, mut time, mut sample) = (0, 0, None);
@@ -1252,7 +1285,7 @@ mod tests {
         walk_tracks(&source, &[0, 1], |reader, stream, name, selected| {
             assert!(selected);
             let lane = kept_samples(&[(0, 2 * SECOND)], |put| each_sample(reader, stream, put)).unwrap();
-            let packets = encode_audio(AAC_BYTES_PER_SECOND, |put| lane.chunks(put)).unwrap();
+            let packets = encode_audio(&Job::default(), AAC_BYTES_PER_SECOND, |put| lane.chunks(put)).unwrap();
             assert!(packets.len() >= 90);
             encoded.push((name, packets));
             Ok(())
@@ -1262,6 +1295,41 @@ mod tests {
         assert_eq!((&*encoded[0].0, &*encoded[1].0), ("low", "high"));
         assert!(encoded[0].1.iter().zip(&encoded[1].1).any(|(a, b)| a.data != b.data));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_stops_the_next_aac_chunk() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.unwrap();
+        let flag = AtomicBool::new(false);
+        let job = Job { cancel: Some(&flag), ..Default::default() };
+        let mut sent = 0;
+        let result = encode_audio(&job, AAC_BYTES_PER_SECOND, |put| {
+            for i in 0..10 {
+                put(i * SECOND / 10, SILENCE)?;
+                sent += 1;
+                flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        assert_eq!(sent, 1);
+        assert_eq!(result.as_ref().err().map(|e| e.code()), Some(E_ABORT));
+        assert_eq!(job.audio(result).err().as_deref(), Some(CANCELLED));
+    }
+
+    #[test]
+    fn cancelled_jobs_stop_even_without_a_video_frame() {
+        let flag = AtomicBool::new(true);
+        let job = Job { cancel: Some(&flag), ..Default::default() };
+        let missing = Path::new("");
+        assert_eq!(trim(missing, missing, &[], &[], false, &job).unwrap_err(), CANCELLED);
+        assert_eq!(join(&[missing.to_owned()], missing, &job).unwrap_err(), CANCELLED);
+        assert_eq!(job.audio::<()>(Err(E_ABORT.into())).unwrap_err(), CANCELLED);
+        flag.store(false, Ordering::Relaxed);
+        assert!(job.check().is_ok());
     }
 
     #[test]
