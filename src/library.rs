@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use serde::de::DeserializeOwned;
@@ -44,7 +44,14 @@ pub struct Clip {
     pub session: usize,
     pub thumb: Option<PathBuf>,
     /// the app's exe icon, once clip has recorded it
-    pub icon: Option<PathBuf>,
+    #[serde(serialize_with = "serialize_icon")]
+    pub icon: Option<Arc<PathBuf>>,
+}
+
+// Share each app's path for the lifetime of a listing. The UI still gets
+// a plain path (or null) with each item.
+fn serialize_icon<S: serde::Serializer>(icon: &Option<Arc<PathBuf>>, serializer: S) -> Result<S::Ok, S::Error> {
+    icon.as_deref().serialize(serializer)
 }
 
 /// What clip remembers about clips beside the files, kept next to the settings.
@@ -291,19 +298,11 @@ fn list_with(
         }
     }
     refresh_thumbs(thumbs, &mut clips);
-    // Check once per app after the video probes, so even clips from different
-    // folders agree on the icon. Check again on every library refresh.
-    let mut icons = HashMap::new();
-    for clip in &mut clips {
-        let found = icons.entry(clip.app.as_str()).or_insert_with(|| {
-            let path = icon(thumbs, &clip.app);
-            path.is_file().then_some(path)
-        });
-        clip.icon = found.clone();
-    }
     newest_first(&mut clips);
-    let sessions = sessions(&clips.iter().map(|clip| (clip.app.as_str(), clip.modified)).collect::<Vec<_>>());
-    clips.iter_mut().zip(sessions).for_each(|(clip, session)| clip.session = session);
+    assign_sessions_and_icons(&mut clips, |app| {
+        let path = icon(thumbs, app);
+        path.is_file().then(|| Arc::new(path))
+    });
     clips
 }
 
@@ -392,24 +391,28 @@ fn newest_first(clips: &mut [Clip]) {
     }
 }
 
-/// Numbers sessions for clips sorted newest first, in the order each session's newest clip comes.
-fn sessions(clips: &[(&str, u64)]) -> Vec<usize> {
-    let mut open: HashMap<&str, (usize, u64)> = HashMap::new();
+/// Number sessions newest first. Check each app's icon once per listing,
+/// so clips from different folders agree even if the cache changes.
+fn assign_sessions_and_icons(clips: &mut [Clip], mut find: impl FnMut(&str) -> Option<Arc<PathBuf>>) {
+    struct App {
+        icon: Option<Arc<PathBuf>>,
+        session: Option<(usize, u64)>,
+    }
+    let mut apps = HashMap::new();
     let mut next = 0;
-    clips
-        .iter()
-        .map(|&(app, modified)| {
-            let session = match open.get(app) {
-                Some(&(session, oldest)) if oldest.saturating_sub(modified) < SESSION_GAP => session,
-                _ => {
-                    next += 1;
-                    next - 1
-                }
-            };
-            open.insert(app, (session, modified));
-            session
-        })
-        .collect()
+    for clip in clips {
+        let app = apps.entry(clip.app.as_str()).or_insert_with(|| App { icon: find(&clip.app), session: None });
+        clip.icon = app.icon.clone();
+        let session = match app.session {
+            Some((session, oldest)) if oldest.saturating_sub(clip.modified) < SESSION_GAP => session,
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        app.session = Some((session, clip.modified));
+        clip.session = session;
+    }
 }
 
 /// Where a clip's still lives, named after what would change if the clip did.
@@ -752,6 +755,20 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn sessions(input: &[(&str, u64)]) -> Vec<usize> {
+        let mut clips: Vec<_> = input
+            .iter()
+            .map(|&(app, modified)| Clip {
+                app: app.into(),
+                modified,
+                session: usize::MAX,
+                ..clip("session", 1, false)
+            })
+            .collect();
+        assign_sessions_and_icons(&mut clips, |_| None);
+        clips.into_iter().map(|clip| clip.session).collect()
+    }
+
     #[test]
     fn sessions_split_on_a_long_gap_and_per_app() {
         let clips = [
@@ -932,9 +949,14 @@ mod tests {
             let shown =
                 list_and_prune(&folder, std::slice::from_ref(&external), &Mutex::new(Marks::default()), &thumbs);
             assert_eq!(shown.len(), 8);
-            for item in shown {
+            let shared = shown.iter().find_map(|clip| clip.icon.as_ref());
+            for item in &shown {
                 let expected = (present && item.app == "Game").then_some(&icon);
-                assert_eq!(item.icon.as_ref(), expected);
+                assert_eq!(item.icon.as_deref(), expected);
+                if let Some(path) = &item.icon {
+                    assert!(Arc::ptr_eq(path, shared.unwrap()));
+                }
+                assert_eq!(serde_json::to_value(item).unwrap()["icon"], serde_json::json!(expected));
             }
         };
         check(false);
