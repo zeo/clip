@@ -301,26 +301,28 @@ pub fn trim(
     // A muted export needs no PCM, even when the source has hours of audio.
     let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
     let mut all = Vec::new();
+    let combine = mix && tracks.len() > 1;
+    let mut audio: Result<Vec<_>> = Ok(Vec::new());
     if !tracks.is_empty() {
         walk_tracks(source, tracks, |reader, stream, name, selected| {
-            let cuts = if selected { spans.as_slice() } else { &[] };
-            let pcm = kept_samples(cuts, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
+            let cuts = if selected && audio.is_ok() { spans.as_slice() } else { &[] };
+            let mut pcm = kept_samples(cuts, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
+            pcm.pad();
             all.push((name, pcm));
+            if selected && !combine {
+                // Don't retain decoded PCM while reading the next lane. Defer
+                // encoder errors until all streams have passed the read checks.
+                encode_ready(&mut audio, tracks, all.len(), |index| {
+                    encode_audio(aac_rate, |put| separate_chunks(&mut all, tracks, index, put))
+                });
+            }
             Ok(())
         })?;
-        for &i in tracks {
-            all[i].1.pad();
-        }
     }
-    let combine = mix && tracks.len() > 1;
-    let audio: Result<Vec<_>> = if combine {
+    if combine {
         let parts: Vec<_> = tracks.iter().map(|&i| &all[i].1).collect();
-        aac(&parts, length, aac_rate).map(|packets| vec![packets])
-    } else {
-        (0..tracks.len())
-            .map(|index| encode_audio(aac_rate, |put| separate_chunks(&mut all, tracks, index, put)))
-            .collect()
-    };
+        audio = aac(&parts, length, aac_rate).map(|packets| vec![packets]);
+    }
     let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
     // Only keep the names through muxing and any video retries, not the decoded PCM.
     let labels: Vec<_> = all.into_iter().map(|(name, _)| name).collect();
@@ -659,6 +661,25 @@ fn cut_chunks(parts: &[&Cut], length: usize, mut put: impl FnMut(i64, &[u8]) -> 
         }
     }
     Ok(())
+}
+
+// Keep encoder and output order even for repeated and reordered selections.
+fn encode_ready<T>(
+    result: &mut Result<Vec<T>>,
+    tracks: &[usize],
+    decoded: usize,
+    mut encode: impl FnMut(usize) -> Result<T>,
+) {
+    while let Ok(ready) = result {
+        let index = ready.len();
+        if tracks.get(index).is_none_or(|&lane| lane >= decoded) {
+            break;
+        }
+        match encode(index) {
+            Ok(packets) => ready.push(packets),
+            Err(error) => *result = Err(error),
+        }
+    }
 }
 
 // Keep a reused lane until its last occurrence. Otherwise give the
@@ -1136,6 +1157,20 @@ mod tests {
         assert_eq!((&*encoded[0].0, &*encoded[1].0), ("low", "high"));
         assert!(encoded[0].1.iter().zip(&encoded[1].1).any(|(a, b)| a.data != b.data));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separate_encodes_wait_only_for_the_next_selected_lane_and_stop_on_error() {
+        let tracks = [1, 0, 1, 3];
+        let mut audio = Ok(Vec::new());
+        for (decoded, expected) in [(1, 0), (2, 3), (3, 3), (4, 4)] {
+            encode_ready(&mut audio, &tracks, decoded, |i| Ok(tracks[i]));
+            assert_eq!(audio.as_deref().unwrap(), &tracks[..expected]);
+        }
+        let mut failed = Ok(Vec::new());
+        encode_ready(&mut failed, &tracks, 2, |i| if i == 1 { Err(E_FAIL.into()) } else { Ok(i) });
+        encode_ready(&mut failed, &tracks, 4, |_| panic!("encoded after failure"));
+        assert_eq!(failed.unwrap_err().code(), E_FAIL);
     }
 
     #[test]
