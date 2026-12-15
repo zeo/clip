@@ -29,7 +29,8 @@ const answers = { clips, settings, status, first_run: false, damaged: [], disk: 
   'window:state': { maximized: false }, game_art: null, mics: [] };
 const stub = `<script>
 (() => {
-  const answers = ${JSON.stringify(answers)};
+  // kept as text and parsed per call, as the host hands each call a fresh value
+  const answers = ${JSON.stringify(Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, JSON.stringify(v)])))};
   const calls = {};
   window.__calls = calls;
   const MO = window.MutationObserver; let records = 0, callbacks = 0;
@@ -37,7 +38,7 @@ const stub = `<script>
   window.__report = () => console.log('mutation records ' + records + ', observer callbacks ' + callbacks + ', nodes ' + document.getElementsByTagName('*').length);
   window.ceri = { windowLabel: 'main',
     invoke(command, args) { calls[command] = (calls[command] || 0) + 1;
-      return command in answers ? Promise.resolve(JSON.parse(JSON.stringify(answers[command]))) : Promise.resolve(null); },
+      return command in answers ? Promise.resolve(JSON.parse(answers[command])) : Promise.resolve(null); },
     listen() { return Promise.resolve(() => {}); },
     emit() { return Promise.resolve(); } };
 })();
