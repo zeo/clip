@@ -2,11 +2,13 @@
 # Runs clip's built web/dist in ceri's own headless engine (the same engine clip.exe embeds, at
 # the version Cargo.lock pins) with a stub host serving CLIPS synthetic clips, drives the UI
 # through driver.js and prints CPU time and peak RSS for each run. Linux or Windows (Git Bash).
-#   npm run build && tests/engine/run.sh [RUNS=5] [CLIPS=3000]
+# STILLS=1 gives the first 256 clips a real 640 px still, which the cards then decode and draw.
+#   npm run build && tests/engine/run.sh [RUNS=5] [CLIPS=3000] [STILLS=0]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 RUNS=${1:-5}
 CLIPS=${2:-3000}
+STILLS=${3:-0}
 CERI=$(cargo metadata --locked --format-version 1 | node -e '
   const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
   console.log(require("path").dirname(m.packages.find((p) => p.name === "ceri-engine").manifest_path));')
@@ -14,9 +16,10 @@ TARGET=${CERI_TARGET:-target/ceri-engine}
 cargo build --release --locked --manifest-path "$CERI/Cargo.toml" --bin ceri-engine --target-dir "$TARGET"
 H=$(mktemp -d)
 trap 'rm -rf "$H"' EXIT
-node tests/engine/harness.mjs web/dist "$H" "$CLIPS"
+node tests/engine/harness.mjs web/dist "$H" "$CLIPS" "$STILLS"
 TICKS=()
-for _ in $(seq 80); do TICKS+=(--tick 100); done
+# the scroll over the stills takes another 11 s of the page's clock
+for _ in $(seq $((STILLS == 1 ? 200 : 80))); do TICKS+=(--tick 100); done
 for _ in $(seq "$RUNS"); do
   python3 -I -c '
 import resource, subprocess, sys, time

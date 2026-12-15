@@ -14,6 +14,12 @@
     steps.push(() => key('3'), () => key('1'));
   }
   steps.push(() => window.__report());
+  // with real stills, Home's grid is then scrolled over the clips that have one, so every still
+  // is shown once, as scrolling a library does
+  if (window.__stills) {
+    steps.push(() => key('1'));
+    for (let y = 0; y <= 21000; y += 300) steps.push(() => document.querySelector('.view')?.scrollTo(0, y));
+  }
   let at = 600;
   for (const step of steps) { setTimeout(step, at); at += 150; }
 })();
