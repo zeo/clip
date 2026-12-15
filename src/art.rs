@@ -22,9 +22,12 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 const RETRY: Duration = Duration::from_secs(7 * 24 * 3600);
 const MOST: usize = 20_000_000;
 const SGDB: &str = "https://www.steamgriddb.com/api/v2";
-// each kind: its steam cdn files, sharpest first, and its steamgriddb listing
+// each kind: its steam cdn files in the order to try, and its steamgriddb listing. a cover card is
+// at most about 260 px wide, so the 600x900 cover stays sharp up to 230% scaling, while the 2x one
+// decodes to 8.6 MB of pixels where it takes 2.2 MB, and ceri keeps every picture it decoded
+// until the window closes
 const KINDS: [(&str, &[&str], &str); 3] = [
-    ("cover", &["library_600x900_2x.jpg", "library_600x900.jpg"], "grids/game/{}?dimensions=600x900"),
+    ("cover", &["library_600x900.jpg", "library_600x900_2x.jpg"], "grids/game/{}?dimensions=600x900"),
     ("hero", &["library_hero_2x.jpg", "library_hero.jpg"], "heroes/game/{}"),
     ("logo", &["logo.png"], "logos/game/{}"),
 ];
