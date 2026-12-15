@@ -2319,6 +2319,15 @@ struct Found {
     path: PathBuf,
 }
 
+// Opening Preferences offers the same folders on every visit. Keep
+// each path just once for the lifetime of the tray process.
+fn remember_folder(offered: &Mutex<Vec<PathBuf>>, path: &Path) {
+    let mut known = offered.lock().expect("offered poisoned");
+    if !known.iter().any(|dir| dir == path) {
+        known.push(path.to_owned());
+    }
+}
+
 /// The folders other clipping apps save to by default that this pc has.
 fn other_folders(shared: &Shared) -> Vec<Found> {
     let (videos, documents) = (ceri::dirs::videos().unwrap_or_default(), ceri::dirs::documents().unwrap_or_default());
@@ -2333,7 +2342,7 @@ fn other_folders(shared: &Shared) -> Vec<Found> {
     ]
     .into_iter()
     .filter_map(|(name, path)| Some(Found { name, path: path.filter(real)? }))
-    .inspect(|found| shared.offered.lock().expect("offered poisoned").push(found.path.clone()))
+    .inspect(|found| remember_folder(&shared.offered, &found.path))
     .collect()
 }
 
@@ -2342,7 +2351,7 @@ fn pick_folder(window: &str, shared: &Shared, from: Option<PathBuf>) -> Result<O
     let owner = handle().windows().and_then(|windows| windows.state(window)).and_then(|state| state.handle);
     let dialog = ceri::FileDialog { default_path: from, owner, ..ceri::FileDialog::default() };
     let Some(picked) = dialog.open_folders()?.and_then(|mut picked| picked.pop()) else { return Ok(None) };
-    shared.offered.lock().expect("offered poisoned").push(picked.clone());
+    remember_folder(&shared.offered, &picked);
     Ok(Some(picked))
 }
 
@@ -2385,6 +2394,12 @@ fn audio_apps() -> Result<Vec<String>, String> {
     crate::audio::playing().map_err(|e| e.to_string())
 }
 
+// A warm cache needs no running-app lookup. save_icon checks again
+// in case another request populated the icon in the meantime.
+fn missing_icons(dir: &Path, exes: &[String]) -> Vec<String> {
+    exes.iter().filter(|exe| !dir.join(format!("{exe}.png")).exists()).cloned().collect()
+}
+
 /// Each exe's icon, saved from a running copy the first time and kept for when it isn't running.
 fn app_icons(shared: &Shared, exes: Vec<String>) -> Result<BTreeMap<String, PathBuf>, String> {
     let dir = shared.cache.join("app-icons");
@@ -2404,7 +2419,8 @@ fn app_icons(shared: &Shared, exes: Vec<String>) -> Result<BTreeMap<String, Path
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        for (exe, pid) in crate::audio::running(&exes) {
+        let missing = missing_icons(&dir, &exes);
+        for (exe, pid) in crate::audio::running(&missing) {
             // an exe without an icon just shows the plain one
             let _ = focus::save_icon(pid, &dir.join(format!("{exe}.png")));
         }
@@ -2445,6 +2461,31 @@ fn windowed_apps() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revisiting_preferences_keeps_one_copy_of_each_offered_folder() {
+        let offered = Mutex::default();
+        for _ in 0..10 {
+            remember_folder(&offered, Path::new("one"));
+            remember_folder(&offered, Path::new("two"));
+        }
+        let known = offered.lock().unwrap();
+        assert_eq!(*known, [Path::new("one"), Path::new("two")]);
+        assert!(!known.contains(&PathBuf::from("other")));
+    }
+
+    #[test]
+    fn only_uncached_app_icons_need_a_running_copy() {
+        let dir = std::env::temp_dir().join(format!("clip-preferences-icons-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let apps = ["a.exe".to_owned(), "b.exe".to_owned()];
+        assert_eq!(missing_icons(&dir, &apps), apps);
+        std::fs::write(dir.join("a.exe.png"), b"icon").unwrap();
+        assert_eq!(missing_icons(&dir, &apps), ["b.exe"]);
+        std::fs::write(dir.join("b.exe.png"), b"icon").unwrap();
+        assert!(missing_icons(&dir, &apps).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_clip_counts_by_where_it_really_is() {

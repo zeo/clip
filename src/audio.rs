@@ -149,12 +149,15 @@ pub fn playing() -> Result<Vec<String>> {
     // whatever thread asks, the session api wants com, and an apartment already set up is fine too
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let pids = Sessions::new(Arc::new(AtomicBool::new(false)))?.scan()?.pids;
-    let processes = Processes::snapshot();
     let own = std::process::id();
+    if pids.iter().all(|&pid| pid == own) {
+        return Ok(Vec::new());
+    }
+    let processes = Processes::entries();
     let mut names: Vec<String> = pids
         .into_iter()
         .filter(|&pid| pid != own)
-        .filter_map(|pid| processes.0.get(&pid).map(|(_, name)| name.clone()))
+        .filter_map(|pid| processes.get(&pid).map(|(_, name)| name.clone()))
         .filter(|name| !DISCORD.contains(&name.as_str()))
         .collect();
     names.sort_unstable();
@@ -164,9 +167,11 @@ pub fn playing() -> Result<Vec<String>> {
 
 /// A running process id for each of these lowercase exe names that has one.
 pub fn running(names: &[String]) -> Vec<(String, u32)> {
-    let processes = Processes::snapshot();
-    let first =
-        |name: &String| processes.0.iter().find(|(_, (_, exe))| exe == name).map(|(&pid, _)| (name.clone(), pid));
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let processes = Processes::entries();
+    let first = |name: &String| processes.iter().find(|(_, (_, exe))| exe == name).map(|(&pid, _)| (name.clone(), pid));
     names.iter().filter_map(first).collect()
 }
 
@@ -174,10 +179,12 @@ pub fn running(names: &[String]) -> Vec<(String, u32)> {
 struct Processes(HashMap<u32, (u32, String)>);
 
 impl Processes {
-    fn snapshot() -> Self {
+    // Preferences only match executable names, never parents. Avoid
+    // opening each process to query a start time the UI doesn't need.
+    fn entries() -> HashMap<u32, (u32, String)> {
         let mut processes = HashMap::new();
         unsafe {
-            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return Self(processes) };
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return processes };
             let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
             while more {
@@ -188,6 +195,12 @@ impl Processes {
             }
             let _ = CloseHandle(snapshot);
         }
+        processes
+    }
+
+    // Only the validated tree can be used to assign recording lanes.
+    fn snapshot() -> Self {
+        let mut processes = Self::entries();
         let started = processes.keys().filter_map(|&pid| Some((pid, started(pid)?))).collect();
         unlink_reused(&mut processes, &started);
         Self(processes)
