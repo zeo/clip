@@ -1,23 +1,18 @@
 <script lang="ts" module>
   import { fileSrc, invoke } from './host';
+  import { bitmap } from './pictures';
   import { queueStill, waitForVideo, watchStill, type StillTask } from './stills';
 
   const LONG_SIDE = 640;
 
+  // decoded without new Image(), whose full-size pixels ceri would keep until the window closes
   async function picture(path: string, task: StillTask): Promise<string> {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.src = fileSrc(path);
-    await new Promise<void>((done, fail) => {
-      task.interrupt = (error) => {
-        img.removeAttribute('src');
-        fail(error);
-      };
-      img.decode().then(done, fail);
-    }).finally(() => {
-      task.interrupt = undefined;
-    });
-    return keep(path, img, img.naturalWidth, img.naturalHeight, task);
+    const image = await bitmap(path);
+    try {
+      return await keep(path, image, image.width, image.height, task);
+    } finally {
+      image.close();
+    }
   }
 
   async function keep(path: string, from: CanvasImageSource, width: number, height: number, task: StillTask): Promise<string> {
