@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { appWindow, fileSrc, invoke, listen } from './host';
+  import { appWindow, invoke, listen } from './host';
   import appIcon from '../../icons/icon-128.png';
   import { art } from './art.svelte';
   import ClipPage from './Clip.svelte';
@@ -12,6 +12,7 @@
   import Icon from './Icon.svelte';
   import Preferences from './Preferences.svelte';
   import Tour from './Tour.svelte';
+  import Smaller from './Smaller.svelte';
   import { ACTIONS, chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, size, withEdits, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
@@ -367,7 +368,8 @@
         title={sentence(status.message)}
         onclick={openQuick}
       >
-        {#if hero}<img src={fileSrc(hero)} alt="" draggable="false" />{/if}
+        <!-- a strip at most 340 px wide, so a copy that size, not the 3840 px hero -->
+        {#if hero}<Smaller path={hero} width={Math.ceil(340 * devicePixelRatio)} />{/if}
         <span class="dot"></span>
         <span class="now-text">
           {#if status.recording}Recording <b>{status.app}</b>{:else if status.paused}Paused{:else}{sentence(status.message)}{/if}

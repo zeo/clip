@@ -4,6 +4,7 @@
   import Clips from './Clips.svelte';
   import Cover from './Cover.svelte';
   import Icon from './Icon.svelte';
+  import Smaller from './Smaller.svelte';
   import Thumb from './Thumb.svelte';
   import { at, day, games, sessionCount, size, type Clip } from './types';
 
@@ -35,7 +36,8 @@
     {@const list = shown.filter((clip) => clip.app === game.app)}
     <header class="banner">
       {#if found?.hero}
-        <img src={fileSrc(found.hero)} alt="" draggable="false" />
+        <!-- the banner is never wider than the screen -->
+        <Smaller path={found.hero} width={Math.ceil(Math.max(screen.width, innerWidth) * devicePixelRatio)} />
       {:else}
         {#key newest.path}<Thumb clip={newest} badge={false} />{/key}
       {/if}
