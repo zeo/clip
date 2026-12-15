@@ -131,9 +131,14 @@ pub unsafe fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Result<Vec
         reader.SetStreamSelection(stream, true)?;
     }
 
-    // Game, desktop, voice and microphone need only a few counters. Keep
-    // full lists for wider inputs to bound work on long common prefixes.
-    const LANES: usize = 4;
+    if tracks.is_empty() {
+        // Still drain the reader so an error isn't silently swallowed.
+        stream_frame_sizes(reader, &found, |_, _| {})?;
+        return Ok(found);
+    }
+    // Include per-app tracks alongside game, desktop, voice and mic.
+    // Cap the number of prefix comparisons on unusually wide inputs.
+    const LANES: usize = 16;
     if found.len().max(tracks.len()) <= LANES {
         let mut seen = [StreamPrefix { candidates: &tracks, len: 0 }; LANES];
         stream_frame_sizes(reader, &found, |lane, size| seen[lane].push(size))?;
@@ -876,6 +881,23 @@ mod tests {
         let tracks = [vec![6, 6, 3], vec![6, 6], vec![]];
         let seen = [vec![], vec![6, 6], vec![6, 6, 3]];
         assert_eq!(order(&[1, 2, 3], &seen, &tracks), [3, 2, 1]);
+    }
+
+    #[test]
+    fn individual_app_tracks_can_diverge_late_or_end_early() {
+        let mut tracks = vec![vec![6; 1000]; 16];
+        for (i, track) in tracks.iter_mut().enumerate() {
+            track.push(100 + i as u32);
+        }
+        let streams: Vec<_> = (1..=16).collect();
+        let mut seen: Vec<_> = tracks.iter().rev().cloned().collect();
+        seen[2].pop();
+        seen[11].push(7);
+        let mut expected: Vec<_> = (1..=16).rev().collect();
+        // Unmatched inputs take free slots in stream order.
+        expected.swap(4, 13);
+        assert_eq!(order(&streams, &seen, &tracks), expected);
+        assert_eq!(order(&streams, &seen, &[]), streams);
     }
 
     #[test]
