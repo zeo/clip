@@ -90,7 +90,10 @@ fn pcm_bytes(t: i64) -> usize {
     (t * RATE as i64 / SECOND) as usize * BLOCK
 }
 
-/// Keep the cut as packets arrive. Pad the silent tail only after all tracks decode successfully.
+const SILENCE: &[u8] = &[0; AUDIO_CHUNK];
+
+/// Keep the cut as packets arrive. A completely silent lane stays empty; pad
+/// the tail of an audible lane only after all tracks decode successfully.
 fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()>) -> Result<Vec<u8>> {
     let mut length = 0;
     let mut cuts = Vec::with_capacity(spans.len());
@@ -113,13 +116,18 @@ fn kept_samples(spans: &[(i64, i64)], read: impl FnOnce(&mut dyn FnMut(i64, &[u8
         for &(from, to, out) in pending.iter().take_while(|&&(from, _, _)| from < end) {
             let (lo, hi) = (start.max(from), end.min(to));
             if lo < hi {
+                let part = &data[lo - start..hi - start];
+                // A muted mic can deliver hours of actual zero samples. Once sound
+                // starts, normal placement fills in the missing leading silence.
+                if kept.is_empty() && part.chunks(AUDIO_CHUNK).all(|p| p == &SILENCE[..p.len()]) {
+                    continue;
+                }
                 let dest = out + (lo - from)..out + (hi - from);
                 // The video already fixed the cut length. Limit the last growth
                 // without reserving the whole track before it has decoded.
                 if dest.end > kept.capacity() && kept.capacity() > length / 2 {
                     kept.reserve_exact(length - kept.len());
                 }
-                let part = &data[lo - start..hi - start];
                 if kept.len() == dest.start {
                     kept.extend_from_slice(part);
                 } else {
@@ -316,25 +324,27 @@ pub fn trim(
         return Err("there are no frames between the start and the end".into());
     }
     // A muted export needs no PCM, even when the source has hours of audio.
+    let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
     let mut all = Vec::new();
     if !tracks.is_empty() {
         read_tracks(source, Some(&spans), tracks, |name, pcm| {
             all.push((name, pcm));
             Ok(())
         })?;
-        let length = spans.iter().map(|&(_, span)| pcm_bytes(span)).sum();
         for &i in tracks {
             let pcm = &mut all[i].1;
-            pcm.reserve_exact(length - pcm.len());
-            pcm.resize(length, 0);
+            if !pcm.is_empty() {
+                pcm.reserve_exact(length - pcm.len());
+                pcm.resize(length, 0);
+            }
         }
     }
     let combine = mix && tracks.len() > 1;
     let audio: Result<Vec<_>> = if combine {
         let parts: Vec<_> = tracks.iter().map(|&i| all[i].1.as_slice()).collect();
-        aac(&parts, aac_rate).map(|packets| vec![packets])
+        aac(&parts, length, aac_rate).map(|packets| vec![packets])
     } else {
-        tracks.iter().map(|&i| aac(&[&all[i].1], aac_rate)).collect()
+        tracks.iter().map(|&i| aac(&[&all[i].1], length, aac_rate)).collect()
     };
     let audio = audio.map_err(|e| format!("can't encode the audio: {}", e.message()))?;
     // Only keep the names through muxing and any video retries, not the decoded PCM.
@@ -635,8 +645,25 @@ fn audio_chunks(parts: &[&[u8]], mut put: impl FnMut(i64, &[u8]) -> Result<()>) 
     Ok(())
 }
 
-fn aac(parts: &[&[u8]], bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
-    encode_audio(bytes_per_second, |put| audio_chunks(parts, put))
+/// Silent lanes still have a name, duration and AAC stream. Ignore them in
+/// the sum, or send the usual timestamped chunks of zeros if none are audible.
+fn cut_chunks(parts: &[&[u8]], length: usize, mut put: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<()> {
+    if parts.iter().all(|part| part.is_empty()) {
+        for at in (0..length).step_by(AUDIO_CHUNK) {
+            let pts = (at / BLOCK) as i64 * SECOND / RATE as i64;
+            put(pts, &SILENCE[..AUDIO_CHUNK.min(length - at)])?;
+        }
+        Ok(())
+    } else if parts.iter().any(|part| part.is_empty()) {
+        let audible: Vec<_> = parts.iter().copied().filter(|part| !part.is_empty()).collect();
+        audio_chunks(&audible, put)
+    } else {
+        audio_chunks(parts, put)
+    }
+}
+
+fn aac(parts: &[&[u8]], length: usize, bytes_per_second: u32) -> Result<Vec<Arc<Packet>>> {
+    encode_audio(bytes_per_second, |put| cut_chunks(parts, length, put))
 }
 
 fn encode_audio(
@@ -999,6 +1026,57 @@ mod tests {
             Err(E_FAIL.into())
         });
         assert_eq!(late.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
+    fn silent_cuts_store_no_pcm_but_keep_their_full_duration() {
+        let spans = [(0, 60 * SECOND)];
+        let silent = kept_samples(&spans, |put| {
+            let packet = [0; 4096];
+            for _ in 0..3000 {
+                put(0, &packet);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(silent.capacity(), 0);
+        let length = 2 * AUDIO_CHUNK + BLOCK;
+        for parts in [&[&silent[..]][..], &[&silent[..], &silent[..]][..]] {
+            let mut chunks = 0;
+            cut_chunks(parts, length, |pts, data| {
+                assert_eq!(pts, chunks * SECOND / 10);
+                assert_eq!(data.len(), if chunks < 2 { AUDIO_CHUNK } else { BLOCK });
+                assert!(data.iter().all(|&b| b == 0));
+                chunks += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(chunks, 3);
+            let error = cut_chunks(parts, length, |_, _| Err(E_ABORT.into())).unwrap_err();
+            assert_eq!(error.code(), E_ABORT);
+        }
+    }
+
+    #[test]
+    fn silence_before_sound_preserves_cut_order_and_does_not_change_the_mix() {
+        let step = SECOND / 10;
+        let cuts = [(step, step), (0, 2 * step), (step, step)];
+        let lane = kept_samples(&cuts, |put| {
+            put(0, &vec![0; AUDIO_CHUNK]);
+            put(step, &vec![31; AUDIO_CHUNK]);
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = vec![31; AUDIO_CHUNK * 4];
+        expected[AUDIO_CHUNK..2 * AUDIO_CHUNK].fill(0);
+        assert_eq!(lane, expected);
+        let mut mixed = Vec::new();
+        cut_chunks(&[&[], &lane, &[]], lane.len(), |_, part| {
+            mixed.extend_from_slice(part);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mixed, expected);
     }
 
     #[test]
