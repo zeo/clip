@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,28 +13,22 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 
-use crate::audio::{audio_type, Aac, AAC_BYTES_PER_SECOND, BLOCK, CHANNELS, RATE};
+use crate::audio::{audio_type, Aac, AAC_BYTES_PER_SECOND, BLOCK, RATE};
 use crate::capture::Converter;
 use crate::encode::{Codec, Encoder, Format, Purpose};
 use crate::ring::{Packet, SECOND};
 use crate::sync::each_sample;
 
+pub mod preview;
+
 /// Every audio track of a clip as 16 bit stereo pcm at `RATE` from the clip's start, with its name.
 pub fn tracks(path: &Path) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
     let mut all = Vec::new();
-    each_track(path, |name, pcm| {
+    read_tracks(path, None, &[], |name, pcm| {
         all.push((name, pcm));
         Ok(())
     })?;
     Ok(all)
-}
-
-/// Hands `each` the audio tracks of a clip one at a time, like `tracks`, so only one is held at once.
-pub fn each_track(
-    path: &Path,
-    each: impl FnMut(String, Vec<u8>) -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
-    read_tracks(path, None, &[], each)
 }
 
 fn read_tracks(
@@ -256,38 +249,6 @@ fn in_track_order<'a>(streams: &[u32], tracks: &[Vec<u32>], seen: impl Fn(usize)
         .collect();
     placed.sort_unstable();
     placed.into_iter().map(|(_, stream)| stream).collect()
-}
-
-pub fn write_wav(path: &Path, pcm: &[u8]) -> std::io::Result<()> {
-    let size = pcm.len() as u32;
-    let mut wav = Vec::with_capacity(44);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + size).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&CHANNELS.to_le_bytes());
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * BLOCK as u32).to_le_bytes());
-    wav.extend_from_slice(&(BLOCK as u16).to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&size.to_le_bytes());
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(&wav)?;
-    file.write_all(pcm)
-}
-
-/// The loudest sample in each of `count` equal stretches of 16 bit stereo pcm, from 0 to 1, padded with
-/// silence when there are fewer frames than stretches.
-pub fn peaks(pcm: &[u8], count: usize) -> Vec<f32> {
-    let per = (pcm.len() / BLOCK / count).max(1) * BLOCK;
-    let loudest = |part: &[u8]| part.as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s).unsigned_abs()).max();
-    pcm.chunks(per)
-        .map(|part| f32::from(loudest(part).unwrap_or(0)) / 32768.0)
-        .chain(std::iter::repeat(0.0))
-        .take(count)
-        .collect()
 }
 
 /// How an export is shaped beyond the cut: a size to fit under, a 9:16 window, and a way to hear
@@ -1038,14 +999,6 @@ mod tests {
             Err(E_FAIL.into())
         });
         assert_eq!(late.unwrap_err().code(), E_FAIL);
-    }
-
-    #[test]
-    fn peaks_take_the_loudest_sample_of_each_stretch_and_pad_a_short_track() {
-        let pcm = |samples: &[i16]| samples.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
-        let frames = pcm(&[0, 16384, -100, 50, i16::MIN, 0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(peaks(&frames, 3), [0.5, 1.0, 6.0 / 32768.0]);
-        assert_eq!(peaks(&frames[..8], 3), [0.5, 100.0 / 32768.0, 0.0]);
     }
 
     #[test]
