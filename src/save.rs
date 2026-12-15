@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -200,30 +201,67 @@ impl Writer {
     }
 }
 
-/// Merge one or two ordered audio lanes directly. Equal timestamps keep their
-/// original lane order, as in the stable sort for wide or out-of-order audio.
+/// Merge ordered audio lanes directly. Equal timestamps keep their original
+/// lane order, as in the stable sort used for out-of-order audio.
 fn interleave<P: AsRef<Packet>>(
     video: u32,
     packets: impl Iterator<Item = Result<P>>,
     lanes: &[u32],
     audio: &[impl AsRef<[Arc<Packet>]>],
     base: i64,
-    mut write: impl FnMut(u32, &Packet) -> Result<()>,
+    write: impl FnMut(u32, &Packet) -> Result<()>,
 ) -> Result<()> {
     let lanes = lanes.iter().copied().zip(audio.iter().map(AsRef::as_ref));
-    let sound = if lanes.len() <= 2 && lanes.clone().all(|(_, lane)| lane.is_sorted_by_key(|p| p.pts)) {
-        let mut lanes = lanes.map(|(id, lane)| (id, &lane[lane.partition_point(|p| p.pts < base)..]));
-        SoundOrder::Pair(lanes.next().unwrap_or((0, &[])), lanes.next().unwrap_or((0, &[])))
-    } else {
+    if !lanes.clone().all(|(_, lane)| lane.is_sorted_by_key(|p| p.pts)) {
         let mut sound: Vec<(u32, &Packet)> = Vec::new();
         for (id, lane) in lanes {
             sound.extend(lane.iter().filter(|p| p.pts >= base).map(|p| (id, &**p)));
         }
         sound.sort_by_key(|(_, p)| p.pts);
-        SoundOrder::Sorted(sound.into_iter())
-    };
+        return merge(video, packets, sound.into_iter(), write);
+    }
 
-    // Load in decode order and release each frame before reading another.
+    let mut lanes = lanes.map(|(id, lane)| (id, &lane[lane.partition_point(|p| p.pts < base)..]));
+    if lanes.len() <= 2 {
+        let mut left = lanes.next().unwrap_or((0, &[]));
+        let mut right = lanes.next().unwrap_or((0, &[]));
+        let sound = std::iter::from_fn(|| {
+            let (id, lane) = match (left.1.first(), right.1.first()) {
+                (Some(x), Some(y)) if x.pts > y.pts => &mut right,
+                (Some(_), _) => &mut left,
+                _ => &mut right,
+            };
+            Some((*id, lane.split_off_first()?.as_ref()))
+        });
+        return merge(video, packets, sound, write);
+    }
+
+    // Only the next timestamp per lane needs sorting. Break ties by
+    // position rather than stream id, as in the stable sort above.
+    let mut lanes: Vec<_> = lanes.filter(|(_, lane)| !lane.is_empty()).collect();
+    let mut heads: BinaryHeap<_> = lanes.iter().enumerate().map(|(i, (_, lane))| Reverse((lane[0].pts, i))).collect();
+    let sound = std::iter::from_fn(|| {
+        let mut first = heads.peek_mut()?;
+        let Reverse((_, i)) = *first;
+        let (id, lane) = &mut lanes[i];
+        let packet = lane.split_off_first().expect("only nonempty lanes are queued");
+        if let Some(next) = lane.first() {
+            *first = Reverse((next.pts, i));
+        } else {
+            std::collections::binary_heap::PeekMut::pop(first);
+        }
+        Some((*id, packet.as_ref()))
+    });
+    merge(video, packets, sound, write)
+}
+
+/// Load in decode order and release each frame before reading another.
+fn merge<'a, P: AsRef<Packet>>(
+    video: u32,
+    packets: impl Iterator<Item = Result<P>>,
+    sound: impl Iterator<Item = (u32, &'a Packet)>,
+    mut write: impl FnMut(u32, &Packet) -> Result<()>,
+) -> Result<()> {
     let mut sound = sound.peekable();
     for loaded in packets {
         let loaded = loaded?;
@@ -234,30 +272,6 @@ fn interleave<P: AsRef<Packet>>(
         write(video, packet)?;
     }
     sound.try_for_each(|(lane, p)| write(lane, p))
-}
-
-/// Borrow ordered packets directly, or walk the sorted fallback list.
-enum SoundOrder<'a> {
-    Pair((u32, &'a [Arc<Packet>]), (u32, &'a [Arc<Packet>])),
-    Sorted(std::vec::IntoIter<(u32, &'a Packet)>),
-}
-
-impl<'a> Iterator for SoundOrder<'a> {
-    type Item = (u32, &'a Packet);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Pair(left, right) => {
-                let (id, lane) = match (left.1.first(), right.1.first()) {
-                    (Some(x), Some(y)) if x.pts > y.pts => right,
-                    (Some(_), _) => left,
-                    _ => right,
-                };
-                Some((*id, lane.split_off_first()?.as_ref()))
-            }
-            Self::Sorted(packets) => packets.next(),
-        }
-    }
 }
 
 /// Media foundation's sink writer on `partial`, with the video and `lanes` aac streams set up.
@@ -1506,6 +1520,21 @@ mod tests {
         audio[0].rotate_right(1);
         audio.push(vec![packet(3, 4)]);
         assert_eq!(run(&audio), [(8, 1), (8, 2), (2, 3), (1, 4), (0, 5), (2, 6)]);
+    }
+
+    #[test]
+    fn wide_merge_uses_lane_order_even_after_a_tie_or_empty_lane() {
+        let lane = |times: &[i64]| {
+            times.iter().map(|&pts| Arc::new(Packet { pts, duration: 1, key: true, data: vec![] })).collect::<Vec<_>>()
+        };
+        let audio = [lane(&[1, 4, 4, 6]), lane(&[1]), lane(&[]), lane(&[3, 4, 6]), lane(&[4, 4, 7])];
+        let mut written = Vec::new();
+        interleave(0, lane(&[4]).into_iter().map(Ok), &[9, 8, 7, 6, 5], &audio, 2, |id, packet| {
+            written.push((id, packet.pts));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, [(6, 3), (9, 4), (9, 4), (6, 4), (5, 4), (5, 4), (0, 4), (9, 6), (6, 6), (5, 7)]);
     }
 
     #[test]
