@@ -760,8 +760,34 @@ struct Sample {
     offset: u64,
     size: u32,
     duration: u32,
-    composition: u32,
-    sync: bool,
+}
+
+// Clip writes no composition offsets, and audio packets are all sync samples.
+// Only build the optional columns when a fragment actually needs them.
+#[derive(Default)]
+struct Samples {
+    entries: Vec<Sample>,
+    composition: Vec<u32>,
+    synced: Option<Vec<u32>>,
+}
+
+impl Samples {
+    fn push(&mut self, sample: Sample, composition: u32, sync: bool) {
+        let i = self.entries.len();
+        if composition != 0 || !self.composition.is_empty() {
+            if self.composition.is_empty() {
+                self.composition.resize(i, 0);
+            }
+            self.composition.push(composition);
+        }
+        match (&mut self.synced, sync) {
+            // Every preceding sample was a sync sample. stss counts from one.
+            (None, false) => self.synced = Some((1..=i as u32).collect()),
+            (Some(synced), true) => synced.push(i as u32 + 1),
+            _ => {}
+        }
+        self.entries.push(sample);
+    }
 }
 
 /// The moov a plain mp4 of `moofs`, each with where it starts, needs in place of the fragmented
@@ -775,7 +801,7 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
         .filter(|(kind, _)| kind == b"trex")
         .map(|(_, trex)| Some((u32_at(trex, 4)?, [u32_at(trex, 12)?, u32_at(trex, 16)?, u32_at(trex, 20)?])))
         .collect::<Option<_>>()?;
-    let mut tracks: HashMap<u32, Vec<Sample>> = HashMap::new();
+    let mut tracks: HashMap<u32, Samples> = HashMap::new();
     for (start, moof) in moofs {
         let mut next = *start;
         for (kind, traf) in boxes(child(moof, &[b"moof"])?)? {
@@ -828,7 +854,7 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
                     let composition = field(0x800)?.unwrap_or(0);
                     // sample_is_non_sync_sample
                     let sync = flags & 0x1_0000 == 0;
-                    samples.push(Sample { offset: cursor, size, duration, composition, sync });
+                    samples.push(Sample { offset: cursor, size, duration }, composition, sync);
                     cursor += size as u64;
                 }
             }
@@ -843,6 +869,7 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
     let scale = scale_of(mvhd)?;
     let mut longest = 0;
     let mut traks = Vec::new();
+    let empty = Samples::default();
     for (kind, trak) in boxes(moov)? {
         if &kind != b"trak" {
             continue;
@@ -850,9 +877,9 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
         let tkhd = child(trak, &[b"tkhd"])?;
         // a lane that never got a packet before a crash plays as a silent track
         let id = u32_at(tkhd, if tkhd.first()? == &1 { 20 } else { 12 })?;
-        let samples = tracks.get(&id).map_or(&[][..], Vec::as_slice);
+        let samples = tracks.get(&id).unwrap_or(&empty);
         let mdhd = child(trak, &[b"mdia", b"mdhd"])?;
-        let media: u64 = samples.iter().map(|s| s.duration as u64).sum();
+        let media: u64 = samples.entries.iter().map(|s| s.duration as u64).sum();
         let shown = (media as u128 * scale / scale_of(mdhd)?) as u64;
         longest = longest.max(shown);
         let stbl = table(child(trak, &[b"mdia", b"minf", b"stbl", b"stsd"])?, samples);
@@ -882,9 +909,10 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// An stbl body for `samples` under the sample descriptions `stsd`, one chunk per run of samples
+/// An stbl body for `track` under the sample descriptions `stsd`, one chunk per run of samples
 /// that sit back to back in the file.
-fn table(stsd: &[u8], samples: &[Sample]) -> Vec<u8> {
+fn table(stsd: &[u8], track: &Samples) -> Vec<u8> {
+    let samples = &track.entries;
     // Emit fixed-width rows straight into the sample table. The number of
     // runs or chunks isn't known until the iterator reaches the last sample.
     fn rows<const N: usize>(out: &mut Vec<u8>, kind: &[u8; 4], version: u8, entries: impl Iterator<Item = [u32; N]>) {
@@ -906,14 +934,13 @@ fn table(stsd: &[u8], samples: &[Sample]) -> Vec<u8> {
     let mut stbl = boxed(b"stsd", stsd);
     let ticks = samples.chunk_by(|a, b| a.duration == b.duration);
     rows(&mut stbl, b"stts", 0, ticks.map(|run| [run.len() as u32, run[0].duration]));
-    if samples.iter().any(|s| s.composition != 0) {
+    if !track.composition.is_empty() {
         // version 1 reads the offsets as signed, as a fragment's version 1 trun holds them
-        let offsets = samples.chunk_by(|a, b| a.composition == b.composition);
-        rows(&mut stbl, b"ctts", 1, offsets.map(|run| [run.len() as u32, run[0].composition]));
+        let offsets = track.composition.chunk_by(|a, b| a == b);
+        rows(&mut stbl, b"ctts", 1, offsets.map(|run| [run.len() as u32, run[0]]));
     }
-    if samples.iter().any(|s| !s.sync) {
-        let synced = samples.iter().enumerate().filter(|(_, s)| s.sync).map(|(i, _)| [i as u32 + 1]);
-        rows(&mut stbl, b"stss", 0, synced);
+    if let Some(synced) = &track.synced {
+        rows(&mut stbl, b"stss", 0, synced.iter().map(|&n| [n]));
     }
 
     let same = samples.first().map(|s| s.size).filter(|&size| samples.iter().all(|s| s.size == size));
@@ -1735,22 +1762,37 @@ mod tests {
     }
 
     #[test]
+    fn sample_table_backfills_implicit_offsets_and_sync_samples_when_needed() {
+        let mut samples = Samples::default();
+        let sample = |offset| Sample { offset, size: 1, duration: 1 };
+        for i in 0..3 {
+            samples.push(sample(i), 0, true);
+        }
+        let stbl = table(b"desc", &samples);
+        assert!(child(&stbl, &[b"ctts"]).is_none());
+        assert!(child(&stbl, &[b"stss"]).is_none());
+        samples.push(sample(3), 9, false);
+        samples.push(sample(4), 0, true);
+        let stbl = table(b"desc", &samples);
+        let words = |kind: &[u8; 4]| -> Vec<u32> {
+            child(&stbl, &[kind]).unwrap()[4..].as_chunks::<4>().0.iter().map(|&w| u32::from_be_bytes(w)).collect()
+        };
+        assert_eq!(words(b"ctts"), [3, 3, 0, 1, 9, 1, 0]);
+        assert_eq!(words(b"stss"), [4, 1, 2, 3, 5]);
+    }
+
+    #[test]
     fn sample_table_keeps_signed_offsets_and_wide_chunk_runs() {
         let start = u32::MAX as u64 - 4;
-        let sample = |delta, duration, offset: i32, sync| Sample {
-            offset: start + delta,
-            size: 2,
-            duration,
-            composition: offset as u32,
-            sync,
+        let mut samples = Samples::default();
+        let mut add = |delta, duration, offset: i32, sync| {
+            samples.push(Sample { offset: start + delta, size: 2, duration }, offset as u32, sync);
         };
-        let samples = [
-            sample(0, 3, -1, false),
-            sample(2, 3, -1, true),
-            sample(6, 2, 0, true),
-            sample(8, 2, 5, false),
-            sample(14, 3, 5, false),
-        ];
+        add(0, 3, -1, false);
+        add(2, 3, -1, true);
+        add(6, 2, 0, true);
+        add(8, 2, 5, false);
+        add(14, 3, 5, false);
         let stbl = table(b"desc", &samples);
         let words = |kind: &[u8; 4]| -> Vec<u32> {
             child(&stbl, &[kind]).unwrap()[4..].as_chunks::<4>().0.iter().map(|&w| u32::from_be_bytes(w)).collect()
