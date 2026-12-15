@@ -1096,6 +1096,48 @@ mod tests {
         assert_eq!(late.unwrap_err().code(), E_FAIL);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn separate_tracks_can_encode_while_the_source_reader_stays_open() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.unwrap();
+        let dir = std::env::temp_dir().join(format!("clip-aac-lanes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("tones.mp4");
+        // A 64x64 black H.264 keyframe (SPS, PPS, IDR), so the real MP4
+        // source and two AAC transforms need neither a GPU nor a capture.
+        let black = [
+            0, 0, 0, 1, 103, 66, 192, 10, 220, 66, 108, 4, 64, 0, 0, 3, 0, 64, 0, 0, 15, 3, 196, 137, 224, 0, 0, 0, 1,
+            104, 206, 15, 200, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0, 9, 2, 201, 201, 201, 215, 93, 117, 215, 93, 117,
+            215, 93, 117, 224,
+        ];
+        let format = Format { width: 64, height: 64, fps: 30, bitrate: 300_000, codec: Codec::H264 };
+        let video: Vec<_> = (0..60)
+            .map(|i| {
+                Arc::new(Packet { pts: format.time(i), duration: format.frame(), key: true, data: black.to_vec() })
+            })
+            .collect();
+        let tones = [crate::tone(440.0).unwrap(), crate::tone(660.0).unwrap()];
+        crate::save::write_mp4(&source, &video, format, &tones, &["low", "high"], None).unwrap();
+
+        let mut encoded = Vec::new();
+        walk_tracks(&source, &[0, 1], |reader, stream, name, selected| {
+            assert!(selected);
+            let lane = kept_samples(&[(0, 2 * SECOND)], |put| each_sample(reader, stream, put)).unwrap();
+            let packets = encode_audio(AAC_BYTES_PER_SECOND, |put| lane.chunks(put)).unwrap();
+            assert!(packets.len() >= 90);
+            encoded.push((name, packets));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(encoded.len(), 2);
+        assert_eq!((&*encoded[0].0, &*encoded[1].0), ("low", "high"));
+        assert!(encoded[0].1.iter().zip(&encoded[1].1).any(|(a, b)| a.data != b.data));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn separate_exports_consume_pcm_only_on_the_final_use_of_each_lane() {
         let length = 2 * AUDIO_CHUNK + BLOCK;
