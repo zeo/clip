@@ -133,15 +133,17 @@
     if (!document.querySelector('dialog[open], [role="dialog"]')) card(path)?.focus({ preventScroll: true });
   });
 
-  function vertical(from: HTMLElement, dir: 1 | -1, far = 0): HTMLElement {
-    return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far);
+  function vertical(from: HTMLElement, index: number, dir: 1 | -1, far = 0): HTMLElement {
+    return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far, index);
   }
 
   function keys(e: KeyboardEvent) {
     const el = (e.target as HTMLElement).closest<HTMLElement>('[role="option"]');
-    const clip = el && clips.find((c) => c.path === el.dataset.path);
-    if (!el || !clip) return;
-    const i = clips.indexOf(clip);
+    if (!el) return;
+    const path = el.dataset.path;
+    const i = clips.findIndex((c) => c.path === path);
+    if (i < 0) return;
+    const clip = clips[i];
     const page = (box?.closest('.view')?.clientHeight ?? 600) * 0.8;
     const mod = e.ctrlKey || e.metaKey;
     const to =
@@ -150,10 +152,10 @@
         : ({
             ArrowLeft: () => clips[i - 1]?.path,
             ArrowRight: () => clips[i + 1]?.path,
-            ArrowUp: () => vertical(el, -1).dataset.path,
-            ArrowDown: () => vertical(el, 1).dataset.path,
-            PageUp: () => vertical(el, -1, page).dataset.path,
-            PageDown: () => vertical(el, 1, page).dataset.path,
+            ArrowUp: () => vertical(el, i, -1).dataset.path,
+            ArrowDown: () => vertical(el, i, 1).dataset.path,
+            PageUp: () => vertical(el, i, -1, page).dataset.path,
+            PageDown: () => vertical(el, i, 1, page).dataset.path,
             Home: () => clips[0].path,
             End: () => clips[clips.length - 1].path
           } as Record<string, () => string | undefined>)[e.key];

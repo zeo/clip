@@ -58,6 +58,33 @@ test('Page navigation crosses gaps, keeps the first horizontal tie and stops at 
   assert.equal(verticalCard(last, cards, -1, 500), from);
 });
 
+test('Ordered navigation stops past the chosen row and preserves the first tie when moving up', () => {
+  const options = Array.from({ length: 2400 }, (_, i) => card(Math.floor(i / 4) * 100 + 0.25, (i % 4) * 100));
+  const index = 1201;
+  const from = options[index];
+  from.getBoundingClientRect = () => ({ top: 30000.25, left: 150 });
+  assert.equal(verticalCard(from, options, -1, 0, index), options[index - 4]);
+  assert.equal(verticalCard(from, options, 1, 250, index), options[index + 12]);
+  assert.ok(options.reduce((n, item) => n + item.reads, 0) < 30);
+  assert.equal(verticalCard(from, options, -1, 0, index + 1), options[index - 4]);
+});
+
+test('Ordered page and row movement matches a full scan across irregular session boundaries', () => {
+  const options = [];
+  let top = 0.25;
+  for (const width of [5, 2, 1, 7, 4, 3, 5, 3, 1]) {
+    for (let i = 0; i < width; i++) options.push(card(top, i * 120));
+    top += width % 2 ? 145.5 : 228.25;
+  }
+  for (const [i, from] of options.entries()) {
+    for (const dir of [-1, 1]) {
+      for (const far of [0, 144, 312, 9999]) {
+        assert.equal(verticalCard(from, options, dir, far, i), verticalCard(from, options, dir, far));
+      }
+    }
+  }
+});
+
 test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
   const events = [];
   const first = Promise.withResolvers();
