@@ -42,13 +42,46 @@ fn cache(path: &Path, read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<()
     result
 }
 
+trait WaveFile: Write + Read + Seek {
+    fn try_sparse(&self) -> bool;
+}
+
+impl WaveFile for File {
+    fn try_sparse(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+
+        // Only our newly created playback cache is eligible. The call
+        // is synchronous and the file owns the handle for its duration.
+        let handle = HANDLE(self.as_raw_handle());
+        let mut returned = 0;
+        unsafe { DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, Some(&mut returned), None) }.is_ok()
+    }
+}
+
+#[cfg(test)]
+impl WaveFile for &mut std::io::Cursor<Vec<u8>> {
+    fn try_sparse(&self) -> bool {
+        false
+    }
+}
+
 fn write_wave(
-    mut file: impl Write + Read + Seek,
+    mut file: impl WaveFile,
     count: usize,
     read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<(), String>,
 ) -> Result<Vec<f32>, String> {
     file.write_all(&[0; 44]).map_err(|e| e.to_string())?;
-    let mut wave = Wave { file, size: 0, pending: Vec::with_capacity(BATCH), page_size: 64 * BLOCK, pages: Vec::new() };
+    let mut wave = Wave {
+        file,
+        size: 0,
+        skipped: 0,
+        tried_sparse: false,
+        pending: Vec::with_capacity(BATCH),
+        page_size: 64 * BLOCK,
+        pages: Vec::new(),
+    };
     let mut result = Ok(());
     read(&mut |time, data| {
         if result.is_ok() {
@@ -61,12 +94,14 @@ fn write_wave(
 struct Wave<F> {
     file: F,
     size: usize,
+    skipped: usize,
+    tried_sparse: bool,
     pending: Vec<u8>,
     page_size: usize,
     pages: Vec<u16>,
 }
 
-impl<F: Write + Read + Seek> Wave<F> {
+impl<F: WaveFile> Wave<F> {
     fn append(&mut self, time: i64, data: &[u8]) -> io::Result<()> {
         // Match decode: a gap inserts silence; an overlap still appends the whole packet.
         let at = time.max(0).saturating_mul(RATE as i64) / SECOND;
@@ -104,7 +139,6 @@ impl<F: Write + Read + Seek> Wave<F> {
     }
 
     fn write_batch(&mut self) -> io::Result<()> {
-        self.file.write_all(&self.pending)?;
         // Fine pages avoid seeking for most bars of a short clip. As the track grows,
         // merge pairs of maxima in place, up to 4 KiB per page (two bytes per 4 KiB).
         if self.pages.len() >= 32768 && self.page_size < MAX_PAGE {
@@ -114,13 +148,36 @@ impl<F: Write + Read + Seek> Wave<F> {
             self.pages.truncate(self.pages.len() / 2);
             self.page_size *= 2;
         }
-        self.pages.extend(self.pending.chunks(self.page_size).map(loudest));
+        // The cache file is always new. A write beyond its end supplies
+        // zeros for the gap, including an unmuted mic's silent lead-in.
+        if super::silent(&self.pending) {
+            self.skipped += self.pending.len();
+            // Ask just once, and only for a substantial gap. A volume
+            // without sparse files still zero-fills writes beyond EOF.
+            if !self.tried_sparse && self.skipped >= BATCH {
+                self.file.try_sparse();
+                self.tried_sparse = true;
+            }
+            self.pages.resize(self.pages.len() + self.pending.len().div_ceil(self.page_size), 0);
+        } else {
+            if self.skipped != 0 {
+                self.file.seek(SeekFrom::Current(self.skipped as i64))?;
+                self.skipped = 0;
+            }
+            self.file.write_all(&self.pending)?;
+            self.pages.extend(self.pending.chunks(self.page_size).map(loudest));
+        }
         Ok(())
     }
 
     fn finish(mut self, count: usize) -> io::Result<Vec<f32>> {
         let tail = self.size - self.pending.len();
         self.write_batch()?;
+        if self.skipped != 0 {
+            // Seeking alone doesn't set the length, so materialize the last byte.
+            self.file.seek(SeekFrom::Current(self.skipped as i64 - 1))?;
+            self.file.write_all(&[0])?;
+        }
         let width = self.page_size;
         self.file.rewind()?;
         self.file.write_all(&header(self.size as u32))?;
@@ -253,6 +310,53 @@ mod tests {
     }
 
     #[test]
+    fn skipped_silence_preserves_wave_length_samples_and_peaks() {
+        let path = std::env::temp_dir().join(format!("clip-silence-{}.wav", std::process::id()));
+        for tail in [0, BLOCK] {
+            let mut pcm = vec![0; BATCH * 4 + tail];
+            pcm[BATCH..BATCH + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+            let peaks = cache(&path, |put| {
+                for part in pcm.chunks(4093) {
+                    put(0, part);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let wav = std::fs::read(&path).unwrap();
+            assert_eq!(wav[..44], header(pcm.len() as u32));
+            assert_eq!(wav[44..], pcm);
+            assert_eq!(peaks.iter().copied().fold(0.0, f32::max), 1.0);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn muted_editor_track_uses_less_disk_on_sparse_volumes() {
+        use std::os::windows::fs::MetadataExt;
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{GetCompressedFileSizeW, FILE_ATTRIBUTE_SPARSE_FILE};
+
+        let path = std::env::temp_dir().join(format!("clip-muted-{}.wav", std::process::id()));
+        let supported = File::create_new(&path).unwrap().try_sparse();
+        std::fs::remove_file(&path).unwrap();
+        let peaks = cache(&path, |put| {
+            put(60 * SECOND, &[0; BLOCK]);
+            Ok(())
+        })
+        .unwrap();
+        let info = std::fs::metadata(&path).unwrap();
+        assert_eq!(info.len(), 44 + (60 * RATE as u64 + 1) * BLOCK as u64);
+        assert!(peaks.iter().all(|&peak| peak == 0.0));
+        if supported {
+            assert_ne!(info.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0, 0);
+            let bytes = unsafe { GetCompressedFileSizeW(&HSTRING::from(path.as_os_str()), None) };
+            assert!(u64::from(bytes) < info.len());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_failed_decode_cleans_up_only_its_own_partial_wave() {
         let path = std::env::temp_dir().join(format!("clip-audio-{}.wav", std::process::id()));
         let failed = cache(&path, |put| {
@@ -285,7 +389,9 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         // Exercise the real source reader without needing a GPU or a user's recording.
         let source = dir.join("input.wav");
-        let pcm = [1u8, 2, 3, 4].repeat(2 * RATE as usize);
+        let mut pcm = [1u8, 2, 3, 4].repeat(2 * RATE as usize);
+        pcm.resize(pcm.len() + 4 * RATE as usize * BLOCK, 0);
+        pcm.extend([4u8, 3, 2, 1].repeat(RATE as usize));
         std::fs::write(&source, [header(pcm.len() as u32), pcm].concat()).unwrap();
         let reference = crate::export::tracks(&source).unwrap();
         let cached = tracks(&source, &dir).unwrap();
@@ -295,7 +401,11 @@ mod tests {
         assert!(wav.len() > BATCH);
         assert_eq!(&wav[44..], &reference[0].1);
         assert_eq!(cached[0].peaks.len(), PEAKS);
-        assert!(cached[0].peaks.iter().all(|&p| p > 0.0));
+        assert!(cached[0].peaks[..200].iter().all(|&p| p > 0.0));
+        assert!(cached[0].peaks[300..600].iter().all(|&p| p == 0.0));
+        assert!(cached[0].peaks[700..].iter().all(|&p| p > 0.0));
+        let replay = crate::export::tracks(&cached[0].path).unwrap();
+        assert_eq!(replay[0].1, reference[0].1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
