@@ -890,24 +890,33 @@ fn mix<T>(
         }
         _ => {}
     }
+    // Bound the wide sum independently of poll length. Reuse just the
+    // consumed part of the first feed and clamp after all feeds and gain.
     let (first, rest) = timelines.split_first_mut().expect("empty lanes returned silence");
-    let mut sum: Vec<_> = {
-        let input = first.pending.drain(..length);
-        input.as_slice().as_chunks::<2>().0.iter().map(|&sample| i16::from_le_bytes(sample) as i32).collect()
-    };
-    for timeline in rest {
-        for (total, sample) in sum.iter_mut().zip(timeline.pending.drain(..length).as_slice().as_chunks::<2>().0) {
-            *total += i16::from_le_bytes(*sample) as i32;
+    const SAMPLES: usize = 512;
+    let mut scratch = [0i32; SAMPLES];
+    let pcm = first.pending[..length].as_chunks_mut::<2>().0;
+    for (i, block) in pcm.chunks_mut(SAMPLES).enumerate() {
+        let totals = &mut scratch[..block.len()];
+        for (total, sample) in totals.iter_mut().zip(block.iter()) {
+            *total = i16::from_le_bytes(*sample) as i32;
+        }
+        let at = i * SAMPLES * 2;
+        for other in rest.iter() {
+            let input = other.pending[at..at + block.len() * 2].as_chunks::<2>().0;
+            for (total, sample) in totals.iter_mut().zip(input) {
+                *total += i16::from_le_bytes(*sample) as i32;
+            }
+        }
+        for (sample, &total) in block.iter_mut().zip(totals.iter()) {
+            let value = if gain == 100 { total } else { total * gain as i32 / 100 };
+            *sample = (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes();
         }
     }
-    let pcm: Vec<u8> = sum
-        .into_iter()
-        .flat_map(|total| {
-            let value = if gain == 100 { total } else { total * gain as i32 / 100 };
-            (value.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()
-        })
-        .collect();
-    Some(consume(pts, &pcm))
+    for other in rest {
+        other.pending.drain(..length);
+    }
+    Some(consume(pts, first.pending.drain(..length).as_slice()))
 }
 
 /// The in-box AAC-LC encoder at 48 kHz stereo.
@@ -1193,6 +1202,27 @@ mod tests {
             assert_eq!(b.pending, tone(10, 19_997));
             assert_eq!(mixed(&mut [&mut b], &mut position, 0), (10 * MS, vec![19_997; values(10)]));
         }
+    }
+
+    #[test]
+    fn gain_reuses_the_consumed_prefix_and_leaves_the_tail_unscaled() {
+        let (mut a, mut b, mut c) = (Timeline::at(0), Timeline::at(0), Timeline::at(0));
+        let mut position = 0;
+        a.push(0, &tone(20, 25_000));
+        b.push(0, &tone(10, 25_000));
+        c.push(0, &tone(10, -19_999));
+        let buffer = a.pending.as_ptr();
+        let result = mix(&mut [&mut a, &mut b, &mut c], &mut position, 0, 50, |pts, pcm| {
+            assert_eq!(pts, 0);
+            assert_eq!(pcm.as_ptr(), buffer);
+            assert_eq!(pcm, tone(10, 15_000));
+            Err::<(), _>("encoder failed")
+        });
+        assert_eq!(result, Some(Err("encoder failed")));
+        assert_eq!(position, 10 * PER_MS);
+        assert!(b.pending.is_empty() && c.pending.is_empty());
+        assert_eq!(a.pending, tone(10, 25_000));
+        assert_eq!(mixed(&mut [&mut a], &mut position, 0), (10 * MS, vec![25_000; values(10)]));
     }
 
     #[test]
