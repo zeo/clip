@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { pickRange, verticalCard } from '../web/src/navigation.ts';
+import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
 import { queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
@@ -456,6 +457,51 @@ test('Thumbnail cards share visibility tracking, release media on hide and ignor
   assert.deepEqual([...visible], [b]);
   stopB();
   assert.equal(observers[1].nodes.size, 0);
+});
+
+test('Stopping a microphone test discards the pending reading and prevents another request', async () => {
+  const reading = Promise.withResolvers();
+  let requests = 0;
+  const levels = [];
+  const meter = microphoneTest(() => {
+    requests++;
+    assert.equal(requests, 1);
+    return reading.promise;
+  }, (level) => levels.push(level), assert.fail);
+  const pending = meter.start();
+  meter.stop();
+  reading.resolve(0.9);
+  await pending;
+  assert.equal(requests, 1);
+  assert.deepEqual(levels, [0, null]);
+});
+
+test('Neither stale readings nor failures can end or overwrite a restarted microphone test', async () => {
+  const pending = [];
+  const levels = [];
+  const errors = [];
+  const meter = microphoneTest(() => {
+    const reading = Promise.withResolvers();
+    pending.push(reading);
+    return reading.promise;
+  }, (level) => levels.push(level), (e) => errors.push(e));
+  const first = meter.start();
+  meter.stop();
+  const second = meter.start();
+  meter.stop();
+  const active = meter.start();
+  pending[2].resolve(0.25);
+  await Promise.resolve();
+  pending[0].resolve(0.8);
+  pending[1].reject('stale');
+  await Promise.all([first, second]);
+  assert.equal(pending.length, 4);
+  assert.deepEqual(levels, [0, null, 0, null, 0, 0.25]);
+  assert.deepEqual(errors, []);
+  pending[3].reject('unavailable');
+  await active;
+  assert.deepEqual(errors, ['unavailable']);
+  assert.equal(levels.at(-1), null);
 });
 
 test('Synchronous library notifications share one scan, then a later edit starts a new one', async () => {

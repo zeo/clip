@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { appVersion, fileSrc, invoke, listen } from './host';
+  import { microphoneTest } from './meter';
   import Bind from './Bind.svelte';
   import { ACTIONS, PRESETS, at, chord, does, length, bufferCost, quality, resolution, sentence, size, type Corner, type AutoGame, type Disk, type Hotkey, type Mic, type Settings, type Status } from './types';
   import { radios, reduced, say, view, zooms } from './view.svelte';
@@ -78,6 +79,7 @@
   let gamesError = $state('');
   let update = $state<{ available: boolean; version: string; notes: string; error: string } | null>(null);
   let updating = $state(false);
+  let meterRow = $state<HTMLDivElement>();
   let level = $state<number | null>(null);
   let sent = $state('');
   let version = $state('');
@@ -189,6 +191,7 @@
             const said = [row.querySelector('.row-label')?.textContent, ...[...row.querySelectorAll('[aria-label]')].map((c) => c.getAttribute('aria-label'))];
             const hit = !words || said.join(' ').toLowerCase().includes(words);
             row.hidden = !hit;
+            if (!hit && row === meterRow) meter.stop();
             inGroup += +hit;
           }
           group.hidden = inGroup === 0;
@@ -222,19 +225,19 @@
     if (draft) draft.volumes = { ...draft.volumes, [name]: percent };
   }
 
-  async function test() {
-    if (level !== null) return (level = null);
-    level = 0;
-    const until = Date.now() + 10_000;
-    while (level !== null && Date.now() < until) {
-      try {
-        level = await invoke<number>('mic_level', { device: draft?.micDevice ?? '' });
-      } catch (e) {
-        error = String(e);
-        break;
-      }
-    }
-    level = null;
+  const meter = microphoneTest(
+    () => invoke<number>('mic_level', { device: draft?.micDevice ?? '' }),
+    (sample) => (level = sample),
+    (e) => (error = String(e))
+  );
+
+  $effect(() => {
+    if (meterRow) return meter.stop;
+  });
+
+  function test() {
+    if (level !== null) meter.stop();
+    else meter.start();
   }
 
   async function notify() {
@@ -596,7 +599,7 @@
                   {#each mics as mic (mic.id)}<option value={mic.id}>{mic.name}</option>{/each}
                 </select>
               </label>
-              <div class="row">
+              <div class="row" bind:this={meterRow}>
                 <span class="row-label">Test microphone level<small>{mics.length ? 'Speak and watch the bar for up to 10 s' : 'No microphone is plugged in'}</small></span>
                 <span class="meter level" role="meter" aria-label="Microphone level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(Math.min(100, (level ?? 0) * 100))}><span style:width="{Math.min(100, (level ?? 0) * 100)}%"></span></span>
                 <button class="gel" aria-pressed={level !== null} disabled={!mics.length} onclick={test}>{level !== null ? 'Stop' : 'Test'}</button>

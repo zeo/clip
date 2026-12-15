@@ -91,20 +91,28 @@
   const cap = $derived(settings?.cap ? settings.cap * GB : null);
   const room = $derived(cap ?? (disk ? used + disk.free : null));
   const short = (h: Hotkey) => (h.action === 'save' && h.seconds ? `Save ${length(h.seconds)}` : ACTIONS[h.action].key);
+  // A hidden window needs neither a live counter nor resource samples.
+  // Read both immediately when it returns, without changing recording state.
+  let hidden = $state(document.hidden);
   let now = $state(Date.now());
   $effect(() => {
-    if (!status.taping) return;
+    if (!status.taping || hidden) return;
     now = Date.now();
     const timer = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(timer);
   });
   let cost = $state<{ cpu: number | null; memory: number; encoder: number | null } | null>(null);
   $effect(() => {
-    if (!quick) return;
-    const read = () => invoke<typeof cost>('cost').then((c) => (cost = c), () => (cost = null));
+    if (!quick || hidden) return;
+    let active = true;
+    const update = (sample: typeof cost) => { if (active) cost = sample; };
+    const read = () => invoke<typeof cost>('cost').then(update, () => update(null));
     read();
     const timer = setInterval(read, 2000);
-    return () => clearInterval(timer);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   });
   const spent = $derived(
     cost &&
@@ -664,6 +672,8 @@
     {/each}
   </div>
 </dialog>
+
+<svelte:document onvisibilitychange={() => (hidden = document.hidden)} />
 
 <svelte:window
   onclick={(e) => {
