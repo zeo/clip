@@ -732,6 +732,7 @@ pub fn defragment(path: &Path) -> std::io::Result<()> {
         }
         at += size;
     }
+    drop(moof); // a trailing fragment without a complete mdat
     let (moov_at, moov) = first.ok_or_else(invalid)?;
     let fragmented = child(&moov, &[b"moov", b"mvex"]).is_some();
     if !fragmented && moofs.is_empty() && at == len {
@@ -741,7 +742,7 @@ pub fn defragment(path: &Path) -> std::io::Result<()> {
         return Err(invalid());
     }
     if !rebuilt {
-        let plain = plain(&moov, &moofs).ok_or_else(invalid)?;
+        let plain = plain(&moov, &mut moofs).ok_or_else(invalid)?;
         file.set_len(end)?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(&plain)?;
@@ -765,7 +766,7 @@ struct Sample {
 
 /// The moov a plain mp4 of `moofs`, each with where it starts, needs in place of the fragmented
 /// `moov`.
-fn plain(moov: &[u8], moofs: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
+fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
     let u32_at = |data: &[u8], at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
     let moov = child(moov, &[b"moov"])?;
     // trex: track id, then the default description index, duration, size and flags
@@ -833,6 +834,9 @@ fn plain(moov: &[u8], moofs: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
             }
             next = cursor;
         }
+        // All sample metadata is now in tracks. Only the file offset is
+        // needed to retire this index after the new moov has been synced.
+        *moof = Vec::new();
     }
     let scale_of = |header: &[u8]| Some(u32_at(header, if header.first()? == &1 { 20 } else { 12 })?.max(1) as u128);
     let mvhd = child(moov, &[b"mvhd"])?;
@@ -1822,11 +1826,18 @@ mod tests {
         let into = moof(0).len() as u32 + 8;
         let media = [fill(&[2, 3], 0x12), fill(&[9, 9], 0x43)].concat();
         file.extend([moof(into), boxed(b"mdat", &media)].concat());
+        // Consuming earlier indexes in memory must never retire them on disk
+        // if a complete later fragment has a malformed index.
+        let path = std::env::temp_dir().join(format!("clip-defragment-{}.mp4", std::process::id()));
+        let broken = [file.as_slice(), &boxed(b"moof", b"bad"), &boxed(b"mdat", &media)].concat();
+        std::fs::write(&path, &broken).unwrap();
+        assert!(defragment(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+
         // cut off mid fragment, as a crash leaves it
         file.extend(&moof(into)[..]);
         file.extend(&boxed(b"mdat", &media)[..12]);
 
-        let path = std::env::temp_dir().join(format!("clip-defragment-{}.mp4", std::process::id()));
         std::fs::write(&path, &file[..start as usize + 20]).unwrap();
         assert!(defragment(&path).is_err(), "no whole fragment to keep");
         std::fs::write(&path, &file).unwrap();
