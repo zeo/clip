@@ -104,10 +104,11 @@ async function encode(
   let count = Math.max(1, Math.ceil((cut.end - cut.start) * fps));
   // Players often stretch 0 or 1 tick to 100 ms. Hold the previous frame for that tail instead.
   if (count > 1 && duration - ticks(count - 1) < 2) count--;
-  // Keep only the changed span of each row for small overlays and cursor moves.
-  // Each span stores the row, first changed column and exclusive end column.
+  // Keep separate spans for overlays far apart on the same row. Bound
+  // the metadata even on noisy frames, with no gap checks per pixel.
   const frames: { top: number; spans: Uint16Array | null; keys: Uint16Array }[] = [];
-  const spans = new Uint16Array(3 * height);
+  const stripe = 128;
+  const spans = new Uint16Array(3 * Math.ceil(width / stripe) * height);
   const screen = new Uint16Array(width * height);
   // One lookup per channel for each of the 16 positions in the dither pattern.
   const quant = new Uint8Array(16 * 256);
@@ -122,22 +123,31 @@ async function encode(
     let used = 0;
     let length = 0;
     for (let y = 0, p = 0; y < height; y++) {
-      let first = width;
-      let end = 0;
-      for (let x = 0; x < width; x++, p++) {
-        const d = ((y & 3) << 10) | ((x & 3) << 8);
-        const key = (quant[d | rgba[p * 4]] << 10) | (quant[d | rgba[p * 4 + 1]] << 5) | quant[d | rgba[p * 4 + 2]];
-        if (i && screen[p] === key) continue;
-        screen[p] = key;
-        counts[key]++;
-        if (x < first) first = x;
-        end = x + 1;
-      }
-      if (end) {
-        spans[used++] = y;
-        spans[used++] = first;
-        spans[used++] = end;
-        length += end - first;
+      for (let x = 0; x < width;) {
+        const stop = Math.min(x + stripe, width);
+        let first = width;
+        let end = 0;
+        for (; x < stop; x++, p++) {
+          const d = ((y & 3) << 10) | ((x & 3) << 8);
+          const key = (quant[d | rgba[p * 4]] << 10) | (quant[d | rgba[p * 4 + 1]] << 5) | quant[d | rgba[p * 4 + 2]];
+          if (i && screen[p] === key) continue;
+          screen[p] = key;
+          counts[key]++;
+          if (x < first) first = x;
+          end = x + 1;
+        }
+        if (end) {
+          // Bridge gaps that cost no more than a new (row, first, end) triple.
+          if (used && spans[used - 3] === y && first - spans[used - 1] <= 3) {
+            length += end - spans[used - 1];
+            spans[used - 1] = end;
+          } else {
+            spans[used++] = y;
+            spans[used++] = first;
+            spans[used++] = end;
+            length += end - first;
+          }
+        }
       }
     }
     const top = used ? spans[0] : 0;
