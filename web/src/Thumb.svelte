@@ -8,14 +8,26 @@
   // decoded without new Image(), whose full-size pixels ceri would keep until the window closes
   async function picture(path: string, task: StillTask): Promise<string> {
     const image = await bitmap(path);
+    const release = once(() => image.close());
     try {
-      return await keep(path, image, image.width, image.height, task);
+      return await keep(path, image, image.width, image.height, task, release);
     } finally {
-      image.close();
+      release();
     }
   }
 
-  async function keep(path: string, from: CanvasImageSource, width: number, height: number, task: StillTask): Promise<string> {
+  function once(run: () => void): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      run();
+    };
+  }
+
+  async function keep(
+    path: string, from: CanvasImageSource, width: number, height: number, task: StillTask, release: () => void
+  ): Promise<string> {
     if (task.cancelled) throw task.cancelled;
     const scale = Math.min(1, LONG_SIDE / Math.max(width, height));
     const canvas = document.createElement('canvas');
@@ -28,7 +40,16 @@
     const jpeg = new Uint8Array(await blob.arrayBuffer());
     // Once submitted, let the cache write finish before the next still starts.
     if (task.cancelled) throw task.cancelled;
-    return await invoke<string>('save_thumb', jpeg, { headers: { clip: encodeURIComponent(path) } });
+    const saving = invoke<string>('save_thumb', jpeg, { headers: { clip: encodeURIComponent(path) } });
+    // The request only needs the JPEG, so its detached pixel source can go while it saves.
+    try {
+      release();
+    } catch (error) {
+      // A failure in cleanup still waits for the submitted write before the next still starts.
+      await saving.catch(() => {});
+      throw error;
+    }
+    return await saving;
   }
 
   // A detached hover player can hold its decoder until garbage collection.
@@ -47,6 +68,10 @@
     // the asset protocol answers with this window's origin, so the canvas stays readable
     video.crossOrigin = 'anonymous';
     video.muted = true;
+    const release = once(() => {
+      video.removeAttribute('src');
+      video.load();
+    });
     try {
       await waitForVideo(video, 'loadeddata', task, () => {
         video.src = fileSrc(path);
@@ -54,10 +79,9 @@
       await waitForVideo(video, 'seeked', task, () => {
         video.currentTime = Math.min(1, video.duration / 2);
       });
-      return await keep(path, video, video.videoWidth, video.videoHeight, task);
+      return await keep(path, video, video.videoWidth, video.videoHeight, task, release);
     } finally {
-      video.removeAttribute('src');
-      video.load();
+      release();
     }
   }
 </script>
