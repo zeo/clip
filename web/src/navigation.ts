@@ -28,3 +28,23 @@ export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, d
   }
   return target ?? from;
 }
+
+// A redrawn Shift range owns only what it added, not pre-existing picks.
+// Keep the overlap selected so each step only notifies the cards that changed.
+export function pickRange(
+  clips: readonly { path: string }[],
+  from: number,
+  to: number,
+  selected: Set<string>,
+  previous: ReadonlySet<string>
+): Set<string> {
+  const next = new Set<string>();
+  for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+    const path = clips[i].path;
+    if (!selected.has(path)) selected.add(path);
+    else if (!previous.has(path)) continue;
+    next.add(path);
+  }
+  for (const path of previous) if (!next.has(path)) selected.delete(path);
+  return next;
+}

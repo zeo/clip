@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { verticalCard } from '../web/src/navigation.ts';
+import { pickRange, verticalCard } from '../web/src/navigation.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
 import { queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
@@ -18,6 +18,37 @@ hooks.deregister();
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Shift selection changes only the moved end and preserves independent picks', () => {
+  const clips = Array.from({ length: 1200 }, (_, i) => ({ path: String(i) }));
+  const writes = [];
+  class Tracked extends Set {
+    add(path) {
+      writes.push('+' + path);
+      return super.add(path);
+    }
+    delete(path) {
+      writes.push('-' + path);
+      return super.delete(path);
+    }
+  }
+  const picked = new Tracked(['7', '700']);
+  let range = pickRange(clips, 20, 1099, picked, new Set());
+  writes.length = 0;
+  range = pickRange(clips, 20, 1100, picked, range);
+  assert.deepEqual(writes, ['+1100']);
+  range = pickRange(clips, 20, 1099, picked, range);
+  assert.deepEqual(writes, ['+1100', '-1100']);
+  range = pickRange(clips, 20, 18, picked, range);
+  assert.deepEqual(new Set(picked), new Set(['7', '700', '18', '19', '20']));
+
+  // Escape clears selection without forgetting the anchor.
+  picked.clear();
+  range = pickRange(clips, 20, 19, picked, range);
+  assert.deepEqual(new Set(picked), new Set(['19', '20']));
+  pickRange([...clips].reverse(), 1179, 1178, picked, range);
+  assert.deepEqual(new Set(picked), new Set(['20', '21']));
+});
 
 function card(top, left) {
   return {

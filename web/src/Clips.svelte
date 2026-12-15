@@ -2,7 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { verticalCard } from './navigation';
+  import { pickRange, verticalCard } from './navigation';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
 
@@ -20,7 +20,7 @@
   const selected = new SvelteSet<string>();
   // where a shift click's range starts, and what the last range from there added
   let anchor: string | null = null;
-  let ranged: string[] = [];
+  let ranged = new Set<string>();
   const columns: [string, Query['sort'] | null][] = [
     ['Name', 'name'],
     ['Game', 'game'],
@@ -43,7 +43,8 @@
   });
   // the order they're drawn in, which every key, range and next clip follows
   const clips = $derived(sessions.flat());
-  const picked = $derived(clips.filter((clip) => selected.has(clip.path)));
+  const picked = $derived(selected.size ? clips.filter((clip) => selected.has(clip.path)) : []);
+  const picking = $derived(picked.length > 0);
   const allStarred = $derived(picked.length > 0 && picked.every((clip) => clip.starred));
   const joinable = $derived(picked.length > 1 && picked.every((clip) => clip.kind === 'clip'));
   let joining = $state<number | null>(null);
@@ -68,20 +69,16 @@
   function pick(clip: Clip, range: boolean) {
     const from = anchor === null ? -1 : clips.findIndex((c) => c.path === anchor);
     const to = clips.indexOf(clip);
+    if (to < 0) return;
     if (range && from >= 0) {
       // a range redrawn from the same start gives back what the last one took, as explorer does
-      for (const path of ranged) selected.delete(path);
-      ranged = clips
-        .slice(Math.min(from, to), Math.max(from, to) + 1)
-        .map((c) => c.path)
-        .filter((path) => !selected.has(path));
-      for (const path of ranged) selected.add(path);
+      ranged = pickRange(clips, from, to, selected, ranged);
       return;
     }
     if (selected.has(clip.path)) selected.delete(clip.path);
     else selected.add(clip.path);
     anchor = clip.path;
-    ranged = [];
+    ranged.clear();
   }
 
   function copy(files: Clip[]) {
@@ -177,7 +174,8 @@
       if (!path) return;
       move(path);
       if (!e.shiftKey) {
-        [anchor, ranged] = [path, []];
+        anchor = path;
+        ranged.clear();
         return;
       }
       anchor ??= clip.path;
@@ -284,14 +282,15 @@
           </div>
         {/if}
       {/if}
-      <ul class="grid" class:picking={picked.length > 0} role="presentation">
+      <ul class="grid" class:picking role="presentation">
         {#each session as clip (clip.path)}
+          {@const chosen = selected.has(clip.path)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <li
             class="clip"
-            class:picked={selected.has(clip.path)}
+            class:picked={chosen}
             role="option"
-            aria-selected={selected.has(clip.path)}
+            aria-selected={chosen}
             tabindex={clip.path === tab ? 0 : -1}
             data-path={clip.path}
             draggable="true"
