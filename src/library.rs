@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -50,11 +51,13 @@ pub struct Clip {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Marks {
+    // These keys and lists are replaced rather than grown in place.
+    // Boxed slices retain no spare capacity while Clip is in the tray.
     /// paths inside the clips folder, with forward slashes
-    starred: HashSet<String>,
-    marked: HashMap<String, Vec<f64>>,
+    starred: HashSet<Box<str>>,
+    marked: HashMap<Box<str>, Box<[f64]>>,
     /// whole lowercase paths of the files clip wrote, the only ones cleanup may delete
-    written: HashSet<String>,
+    written: HashSet<Box<str>>,
     /// the files in clip's own default folder were taken as written once
     seeded: bool,
     /// Where this snapshot already exists. Startup seeds and trims on
@@ -115,39 +118,43 @@ impl Marks {
     }
 
     pub fn starred(&self, folder: &Path, path: &Path) -> bool {
-        !self.starred.is_empty() && self.starred.contains(&key(folder, path))
+        !self.starred.is_empty() && self.starred.contains(key(folder, path).as_ref())
     }
 
     pub fn star(&mut self, folder: &Path, path: &Path, on: bool) {
         self.saved = None;
         let key = key(folder, path);
         if on {
-            self.starred.insert(key);
+            self.starred.insert(key.into());
         } else {
-            self.starred.remove(&key);
+            self.starred.remove(key.as_ref());
         }
     }
 
-    pub fn marks(&self, folder: &Path, path: &Path) -> Vec<f64> {
-        self.marked.get(&key(folder, path)).cloned().unwrap_or_default()
+    pub fn marks(&self, folder: &Path, path: &Path) -> &[f64] {
+        self.at(&key(folder, path))
+    }
+
+    fn at(&self, key: &str) -> &[f64] {
+        self.marked.get(key).map_or(&[], Box::as_ref)
     }
 
     pub fn mark(&mut self, folder: &Path, path: &Path, at: Vec<f64>) {
         self.saved = None;
         if at.is_empty() {
-            self.marked.remove(&key(folder, path));
+            self.marked.remove(key(folder, path).as_ref());
         } else {
-            self.marked.insert(key(folder, path), at);
+            self.marked.insert(key(folder, path).into(), at.into_boxed_slice());
         }
     }
 
     pub fn moved(&mut self, folder: &Path, from: &Path, to: &Path) {
         self.saved = None;
-        if self.starred.remove(&key(folder, from)) {
-            self.starred.insert(key(folder, to));
+        if self.starred.remove(key(folder, from).as_ref()) {
+            self.starred.insert(key(folder, to).into());
         }
-        if let Some(at) = self.marked.remove(&key(folder, from)) {
-            self.marked.insert(key(folder, to), at);
+        if let Some(at) = self.marked.remove(key(folder, from).as_ref()) {
+            self.marked.insert(key(folder, to).into(), at);
         }
         if self.written.remove(&whole(from)) {
             self.written.insert(whole(to));
@@ -156,19 +163,26 @@ impl Marks {
 
     pub fn forget(&mut self, folder: &Path, path: &Path) {
         self.saved = None;
-        self.starred.remove(&key(folder, path));
-        self.marked.remove(&key(folder, path));
+        self.starred.remove(key(folder, path).as_ref());
+        self.marked.remove(key(folder, path).as_ref());
         self.written.remove(&whole(path));
     }
 }
 
-fn key(folder: &Path, path: &Path) -> String {
-    path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/")
+fn key<'a>(folder: &Path, path: &'a Path) -> Cow<'a, str> {
+    let key = path.strip_prefix(folder).unwrap_or(path).to_string_lossy();
+    if key.contains('\\') {
+        Cow::Owned(key.replace('\\', "/"))
+    } else {
+        key
+    }
 }
 
 // windows paths match in any case
-fn whole(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+fn whole(path: &Path) -> Box<str> {
+    let path = path.to_string_lossy();
+    let lower = if path.contains('/') { path.replace('/', "\\").to_lowercase() } else { path.to_lowercase() };
+    lower.into_boxed_str()
 }
 
 /// What a json file holds, None when there's none yet. One that won't parse is copied beside itself
@@ -333,7 +347,7 @@ fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, include_marks: b
             let name = path.file_stem()?.to_string_lossy().into_owned();
             let (starred, at) = if include_marks && !marks.marked.is_empty() {
                 let key = key(folder, &path);
-                (marks.starred.contains(&key), marks.marked.get(&key).cloned().unwrap_or_default())
+                (marks.starred.contains(key.as_ref()), marks.at(&key).to_vec())
             } else {
                 (marks.starred(folder, &path), Vec::new())
             };
@@ -978,6 +992,26 @@ mod tests {
         marks.store(&file).unwrap();
         assert!(Marks::load(&file).1.is_none() && !root.join("library.json.new").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_library_paths_and_mark_arrays_round_trip_without_format_changes() {
+        let json = r#"{
+            "starred": ["Game/first.mp4"],
+            "marked": {"Game/first.mp4": [0.25, 30.0], "second.mp4": [8.0]},
+            "written": ["clips\\game\\first.mp4"],
+            "seeded": true
+        }"#;
+        let mut marks: Marks = serde_json::from_str(json).unwrap();
+        let folder = Path::new("clips");
+        let path = folder.join("Game/first.mp4");
+        assert!(marks.ours(&path) && marks.starred(folder, &path));
+        assert_eq!(marks.marks(folder, &path), [0.25, 30.0]);
+        assert_eq!(serde_json::to_value(&marks).unwrap(), serde_json::from_str::<serde_json::Value>(json).unwrap());
+        marks.mark(folder, &path, vec![1.0]);
+        assert_eq!(marks.marks(folder, &path), [1.0]);
+        marks.mark(folder, &path, Vec::new());
+        assert!(marks.marks(folder, &path).is_empty());
     }
 
     #[test]

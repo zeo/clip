@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Check sampler accounting
         shell: pwsh
         run: ./tests/idle/test-process-memory.ps1
@@ -40,3 +41,25 @@ jobs:
         shell: pwsh
         timeout-minutes: 4
         run: ./tests/idle/clip.ps1 -Preview
+      - name: Compare retained metadata on adjacent library builds
+        if: github.event_name == 'push'
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          # Only compare isolated library changes paired with these diagnostics.
+          $changed = @(git diff --name-only HEAD~1 HEAD -- . ':!tests/idle' ':!.github/workflows/idle.yml')
+          if ($LASTEXITCODE) { throw 'Missing comparison history' }
+          if ($changed -notcontains 'src/library.rs' -or
+              @($changed | Where-Object { $_ -notin 'src/library.rs','src/app.rs' }).Count) { return }
+          Write-Host "Candidate: $((Get-FileHash target/release/clip.exe).Hash)"
+          foreach ($n in 6000,30000) { ./tests/idle/clip.ps1 -Metadata $n }
+          try {
+            git restore --source=HEAD~1 -- src/library.rs src/app.rs
+            if ($LASTEXITCODE) { throw 'Could not load baseline library sources' }
+            cargo build --release --locked
+            if ($LASTEXITCODE) { throw 'Baseline did not build' }
+            Write-Host "Baseline: $((Get-FileHash target/release/clip.exe).Hash)"
+            foreach ($n in 30000,6000) { ./tests/idle/clip.ps1 -Metadata $n }
+          } finally {
+            git restore --source=HEAD -- src/library.rs src/app.rs
+          }

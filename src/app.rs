@@ -2026,7 +2026,7 @@ fn export(
     })
     .and_then(|(path, out)| {
         marked(shared, |marks, folder| {
-            marks.mark(folder, &out, carried(&marks.marks(folder, &path), &ranges));
+            marks.mark(folder, &out, carried(marks.marks(folder, &path), &ranges));
             // a replace keeps the clip's place and whether clip wrote it
             if out != path {
                 marks.wrote(&out);
@@ -2071,7 +2071,7 @@ fn join(app: &AppHandle, shared: &Shared, paths: Vec<PathBuf>) -> Result<PathBuf
             let moved = paths
                 .iter()
                 .zip(starts)
-                .flat_map(|(path, start)| marks.marks(folder, path).into_iter().map(move |at| start + at));
+                .flat_map(|(path, start)| marks.marks(folder, path).iter().map(move |&at| start + at));
             let moved = moved.collect();
             marks.mark(folder, &out, moved);
             marks.wrote(&out);

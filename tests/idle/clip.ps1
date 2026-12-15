@@ -1,7 +1,7 @@
-# Empty-library baseline or first video preview on a disposable hosted Windows runner. No real clips,
+# Empty, metadata-only or first video preview on a disposable hosted Windows runner. No real clips,
 # games, installer or signed release. The sampler and fixture are from
 # zeo/termie@b9801a7bedad517b462f23914fdbf285f30165bc, tests/idle.
-param([switch]$Preview)
+param([switch]$Preview, [ValidateSet('0','6000','30000')][int]$Metadata = 0)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
 
@@ -166,6 +166,26 @@ function Open-Clip {
     }
 }
 
+# Synthetic historical records, not recordings. Always use the same path
+# lengths, stars and markers regardless of the runner or profile's name.
+function Write-LibraryFixture([string]$File, [int]$Count) {
+    $written = [Collections.Generic.List[string]]::new()
+    $starred = [Collections.Generic.List[string]]::new()
+    $marked = [ordered]@{}
+    for ($i = 0; $i -lt $Count; ++$i) {
+        $path = "Racing Game ð $($i % 16)/Ranked - 2026-10-12 13-15-23 #$i.mp4"
+        $written.Add(('C:\Users\Example\Videos\Clips\' + $path.Replace('/', '\')).ToLowerInvariant())
+        if ($i % 7 -eq 0) { $starred.Add($path) }
+        if ($i % 3 -eq 0) {
+            $marked[$path] = @(1.25)
+            if ($i % 8 -eq 0) { $marked[$path] = @(1.0,12.5,23.0) }
+        }
+    }
+    [ordered]@{starred = $starred; marked = $marked; written = $written; seeded = $true} |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding utf8NoBOM
+}
+
+if ($Metadata -and $Preview) { throw 'Metadata is a cold tray test only' }
 $id = 'idle-' + [guid]::NewGuid().ToString('N')
 $name = 'clip-recorder-' + $id
 $dir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $name
@@ -179,6 +199,11 @@ foreach ($path in @($dir, $cache, $folder, $thumbs)) {
 if ($Preview) {
     # Synthetic H.264, 24fps: red 0–0.5s, lime 0.5–2s. No personal media.
     Copy-Item -LiteralPath "$PSScriptRoot/preview.mp4" -Destination $folder
+}
+if ($Metadata) {
+    $library = Join-Path $dir 'library.json'
+    Write-LibraryFixture $library $Metadata
+    $digest = (Get-FileHash -LiteralPath $library).Hash
 }
 $settings = @{
     folder = $folder; startWithWindows = $false; openOnStart = $false; closeToTray = $true
@@ -198,6 +223,14 @@ try {
         (Test-Path -LiteralPath (Join-Path $cache 'icon.png')) -and (Test-Phase 'tray')
     }
     if (Test-Path -LiteralPath (Join-Path $dir 'settings.json.bad')) { throw 'Seed settings were rejected' }
+    if ($Metadata) {
+        Record-Idle "cold-tray-$Metadata" 'tray'
+        if ((Test-Path -LiteralPath "$library.bad") -or (Get-FileHash -LiteralPath $library).Hash -ne $digest) {
+            throw 'Rejected or rewritten metadata fixture'
+        }
+        Write-Output "Verified $Metadata unchanged synthetic metadata entries; fixture SHA256: $digest"
+        return
+    }
     if ($Preview) {
         Start-Sleep -Seconds 2
         Open-Clip
