@@ -138,6 +138,16 @@ impl<F: WaveFile> Wave<F> {
         Ok(())
     }
 
+    fn skip(&mut self, n: usize) {
+        self.skipped += n;
+        // Ask just once, and only for a substantial gap. A volume
+        // without sparse files still zero-fills writes beyond EOF.
+        if !self.tried_sparse && self.skipped >= BATCH / 2 {
+            self.file.try_sparse();
+            self.tried_sparse = true;
+        }
+    }
+
     fn write_batch(&mut self) -> io::Result<()> {
         // Fine pages avoid seeking for most bars of a short clip. As the track grows,
         // merge pairs of maxima in place, up to 4 KiB per page (two bytes per 4 KiB).
@@ -151,20 +161,22 @@ impl<F: WaveFile> Wave<F> {
         // The cache file is always new. A write beyond its end supplies
         // zeros for the gap, including an unmuted mic's silent lead-in.
         if super::silent(&self.pending) {
-            self.skipped += self.pending.len();
-            // Ask just once, and only for a substantial gap. A volume
-            // without sparse files still zero-fills writes beyond EOF.
-            if !self.tried_sparse && self.skipped >= BATCH {
-                self.file.try_sparse();
-                self.tried_sparse = true;
-            }
+            self.skip(self.pending.len());
             self.pages.resize(self.pages.len() + self.pending.len().div_ceil(self.page_size), 0);
         } else {
+            // A voice burst can start or end partway through a batch.
+            // Skip long quiet edges, still writing the middle in one go.
+            let prefix = self.pending.chunks_exact(MAX_PAGE).take_while(|part| super::silent(part)).count() * MAX_PAGE;
+            let suffix = self.pending.rchunks_exact(MAX_PAGE).take_while(|part| super::silent(part)).count() * MAX_PAGE;
+            let first = if self.skipped != 0 || prefix >= MAX_PAGE * 4 { prefix } else { 0 };
+            let last = self.pending.len() - if suffix >= MAX_PAGE * 4 { suffix } else { 0 };
+            self.skip(first);
             if self.skipped != 0 {
                 self.file.seek(SeekFrom::Current(self.skipped as i64))?;
                 self.skipped = 0;
             }
-            self.file.write_all(&self.pending)?;
+            self.file.write_all(&self.pending[first..last])?;
+            self.skip(self.pending.len() - last);
             self.pages.extend(self.pending.chunks(self.page_size).map(loudest));
         }
         Ok(())
@@ -307,6 +319,24 @@ mod tests {
         assert!(pcm[BLOCK..start].iter().all(|&b| b == 0));
         assert_eq!(&pcm[start..start + packet.len()], &packet);
         assert_eq!(&pcm[start + packet.len()..], &[2; BLOCK]);
+    }
+
+    #[test]
+    fn quiet_edges_across_batches_keep_both_sides_of_voice_bursts() {
+        let mut file = Cursor::new(Vec::new());
+        let mut pcm = vec![0; BATCH * 2 + MAX_PAGE * 12];
+        for i in [MAX_PAGE + BLOCK, BATCH / 2, BATCH + BATCH / 4, 2 * BATCH + MAX_PAGE] {
+            pcm[i..i + 2].copy_from_slice(&i16::MIN.to_le_bytes());
+        }
+        let peaks = write_wave(&mut file, PEAKS, |put| {
+            for part in pcm.chunks(4093) {
+                put(0, part);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&file.get_ref()[44..], pcm);
+        assert_eq!(peaks.iter().filter(|&&peak| peak == 1.0).count(), 4);
     }
 
     #[test]
