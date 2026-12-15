@@ -316,65 +316,80 @@ pub fn trim_folder(folder: &Path, marks: &Marks, cap: u64, before: u64) -> Vec<P
 }
 
 fn inventory(folder: &Path, sources: &[PathBuf], marks: &Marks, include_marks: bool) -> Vec<Clip> {
-    // clips saved before clip sorted them by app were all of the desktop
+    let item = |entry: std::fs::DirEntry, app: String, source: Option<String>| {
+        let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        let path = entry.path();
+        let kind = kind(&path)?;
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        let (starred, at) = if include_marks && !marks.marked.is_empty() {
+            let key = key(folder, &path);
+            (marks.starred.contains(key.as_ref()), marks.at(&key).to_vec())
+        } else {
+            (marks.starred(folder, &path), Vec::new())
+        };
+        let bytes = meta.len();
+        Some(Clip {
+            path,
+            kind,
+            source,
+            app,
+            name,
+            bytes,
+            modified,
+            seconds: 0.0,
+            fps: 0.0,
+            hdr: false,
+            starred,
+            marks: at,
+            session: 0,
+            thumb: None,
+            icon: None,
+        })
+    };
+    // Files at the root predate app folders and belong to the desktop.
+    // Without external folders there's no need to retain directory entries
+    // for duplicate detection. Build the listing directly during the walk.
+    if sources.is_empty() {
+        let mut clips = Vec::new();
+        visit_media(folder, "desktop", |entry, app| clips.extend(item(entry, app.to_owned(), None)));
+        return clips;
+    }
+    external_inventory(folder, sources)
+        .into_iter()
+        .filter_map(|(entry, app, source)| item(entry, app, source))
+        .collect()
+}
+
+fn external_inventory(folder: &Path, sources: &[PathBuf]) -> Vec<(std::fs::DirEntry, String, Option<String>)> {
     let mut found: Vec<_> = scan(folder, "desktop").into_iter().map(|(entry, app)| (entry, app, None)).collect();
-    if !sources.is_empty() {
-        let mut seen: HashSet<PathBuf> = found.iter().map(|(entry, ..)| entry.path()).collect();
-        let mut copies: HashSet<(String, u64)> = found
-            .iter()
-            .filter_map(|(entry, ..)| {
-                Some((entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().ok()?.len()))
-            })
-            .collect();
-        for source in sources {
-            let name = folder_name(source);
-            for (entry, app) in scan(source, &name) {
-                let copy =
-                    (entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().map_or(0, |meta| meta.len()));
-                if seen.insert(entry.path()) && copies.insert(copy) {
-                    found.push((entry, app, Some(name.clone())));
-                }
+    let mut seen: HashSet<PathBuf> = found.iter().map(|(entry, ..)| entry.path()).collect();
+    let mut copies: HashSet<(String, u64)> = found
+        .iter()
+        .filter_map(|(entry, ..)| {
+            Some((entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().ok()?.len()))
+        })
+        .collect();
+    for source in sources {
+        let name = folder_name(source);
+        for (entry, app) in scan(source, &name) {
+            let copy =
+                (entry.file_name().to_string_lossy().to_lowercase(), entry.metadata().map_or(0, |meta| meta.len()));
+            if seen.insert(entry.path()) && copies.insert(copy) {
+                found.push((entry, app, Some(name.clone())));
             }
         }
     }
     found
-        .into_iter()
-        .filter_map(|(entry, app, source)| {
-            let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
-            let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
-            let path = entry.path();
-            let kind = kind(&path)?;
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            let (starred, at) = if include_marks && !marks.marked.is_empty() {
-                let key = key(folder, &path);
-                (marks.starred.contains(key.as_ref()), marks.at(&key).to_vec())
-            } else {
-                (marks.starred(folder, &path), Vec::new())
-            };
-            let bytes = meta.len();
-            Some(Clip {
-                path,
-                kind,
-                source,
-                app,
-                name,
-                bytes,
-                modified,
-                seconds: 0.0,
-                fps: 0.0,
-                hdr: false,
-                starred,
-                marks: at,
-                session: 0,
-                thumb: None,
-                icon: None,
-            })
-        })
-        .collect()
 }
 
 fn newest_first(clips: &mut [Clip]) {
-    clips.sort_by_key(|clip| std::cmp::Reverse(clip.modified));
+    // Stable ties matter for sessions and cleanup. Sort compact indices
+    // rather than allocating a second buffer of full Clip records.
+    let key = |clip: &Clip| std::cmp::Reverse(clip.modified);
+    if !clips.is_sorted_by_key(key) {
+        clips.sort_by_cached_key(key);
+    }
 }
 
 /// Numbers sessions for clips sorted newest first, in the order each session's newest clip comes.
@@ -734,6 +749,17 @@ mod tests {
         let mut marks = Marks::default();
         clips.iter().for_each(|clip| marks.wrote(&clip.path));
         marks
+    }
+
+    #[test]
+    fn newest_first_preserves_directory_order_for_tied_times() {
+        let mut clips = [("a", 1), ("b", u64::MAX), ("c", 1), ("d", u64::MAX), ("e", 0)]
+            .map(|(name, modified)| Clip { modified, ..clip(name, 0, false) });
+        // Both the sorting path and an already sorted listing keep the same newest file.
+        for _ in 0..2 {
+            newest_first(&mut clips);
+            assert_eq!(clips.each_ref().map(|c| c.name.as_str()), ["b", "d", "a", "c", "e"]);
+        }
     }
 
     #[test]
