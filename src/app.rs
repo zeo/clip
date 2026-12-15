@@ -2291,14 +2291,18 @@ fn within(folder: &Path, others: &[PathBuf], path: &Path, kinds: &[&str], source
     let shown = !path.components().any(|part| part == Component::ParentDir)
         && file.extension().is_some_and(|e| kinds.iter().any(|kind| e.eq_ignore_ascii_case(kind)))
         && file.is_file();
-    let theirs = others.iter().any(|root| under(root));
-    if shown && (under(folder) || sources && theirs) {
-        Ok(())
-    } else if shown && theirs {
-        Err(format!("{} is in another app's folder, clip only reads it", path.display()))
-    } else {
-        Err(format!("{} is not a clip", path.display()))
+    // A validated file in Clip's own library doesn't depend on any of
+    // the other apps' folders being online, even for a bulk operation.
+    if shown && under(folder) {
+        return Ok(());
     }
+    if shown && others.iter().any(|root| under(root)) {
+        if sources {
+            return Ok(());
+        }
+        return Err(format!("{} is in another app's folder, clip only reads it", path.display()));
+    }
+    Err(format!("{} is not a clip", path.display()))
 }
 
 /// The folder files made from `path` go in, made if it's new.
@@ -2456,6 +2460,10 @@ mod tests {
         assert!(made.unwrap().status.success());
         let cased = PathBuf::from(folder.to_string_lossy().to_uppercase());
         let mp4 = ["mp4"];
+        let others = [base.join("missing"), outside.clone()];
+        assert!(within(&cased, &others, &folder.join("game/a.mp4"), &mp4, false).is_ok());
+        assert!(within(&folder, &others, &folder.join("link/b.mp4"), &mp4, false).is_err());
+        assert!(within(&folder, &others, &folder.join("link/b.mp4"), &mp4, true).is_ok());
         assert!(within(&cased, &[], &folder.join("game").join("a.mp4"), &mp4, false).is_ok());
         assert!(within(&folder, &[], &folder.join("a.exe"), &mp4, false).is_err());
         assert!(within(&folder, &[], &folder.join("link").join("b.mp4"), &mp4, false).is_err());
