@@ -8,6 +8,7 @@
   import Clips from './Clips.svelte';
   import Games from './Games.svelte';
   import Home from './Home.svelte';
+  import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
   import Preferences from './Preferences.svelte';
   import Tour from './Tour.svelte';
@@ -44,7 +45,6 @@
   let found = $state.raw<readonly Clip[]>([]);
   // an empty library only says so once the clips have been read
   let loaded = $state(false);
-  let refreshes = 0;
   const clips = $derived(withEdits(found, gone, stars));
   let disk = $state<Disk | null>(null);
   let mics = $state<Mic[]>([]);
@@ -186,22 +186,27 @@
     appWindow.setZoom(view.zoom / 100);
   });
 
-  async function refresh() {
-    const ticket = ++refreshes;
+  const refresh = libraryRefresh(async (current) => {
     try {
-      const read = await Promise.all([invoke<Settings>('settings'), invoke<Clip[]>('clips')]);
-      // a refresh that started later may have finished first, and its list is the newer one
-      if (ticket !== refreshes) return;
-      [settings, found] = read;
+      // Even if settings failed, wait for the full library scan before retrying.
+      const [prefs, items] = await Promise.allSettled([invoke<Settings>('settings'), invoke<Clip[]>('clips')]);
+      if (!current()) return;
+      if (prefs.status === 'rejected') throw prefs.reason;
+      if (items.status === 'rejected') throw items.reason;
+      settings = prefs.value;
+      found = items.value;
     } catch (e) {
-      if (ticket === refreshes) say(`Can't read the clips: ${e}`, true);
+      if (current()) say(`Can't read the clips: ${e}`, true);
       return;
     } finally {
-      loaded = true;
+      if (current()) loaded = true;
     }
     reconcile(found, gone, stars);
-    invoke<Disk>('disk', { folder: settings.folder }).then((d) => (disk = d), () => (disk = null));
-  }
+    invoke<Disk>('disk', { folder: settings.folder }).then(
+      (d) => { if (current()) disk = d; },
+      () => { if (current()) disk = null; }
+    );
+  });
 
   onMount(() => {
     invoke<Status>('status').then((s) => (status = s));

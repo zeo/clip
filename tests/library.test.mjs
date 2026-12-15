@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { verticalCard } from '../web/src/navigation.ts';
+import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
 import { queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
 
@@ -354,4 +355,57 @@ test('Thumbnail cards share visibility tracking, release media on hide and ignor
   assert.deepEqual([...visible], [b]);
   stopB();
   assert.equal(observers[1].nodes.size, 0);
+});
+
+test('Synchronous library notifications share one scan, then a later edit starts a new one', async () => {
+  const versions = [];
+  const refresh = libraryRefresh(async (current) => { versions.push(current); });
+  await Promise.all(Array.from({ length: 20 }, refresh));
+  assert.equal(versions.length, 1);
+  assert.ok(versions[0]());
+  await refresh();
+  assert.equal(versions.length, 2);
+  assert.equal(versions[0](), false); // a late disk report for the old folder
+  assert.ok(versions[1]());
+});
+
+test('Bursts during a library read wait for the newest snapshot, including edits during the retry', async () => {
+  const pending = [];
+  const shown = [];
+  const refresh = libraryRefresh(async (current) => {
+    const read = Promise.withResolvers();
+    pending.push(read);
+    const value = await read.promise;
+    if (current()) shown.push(value);
+  });
+  const first = refresh();
+  await Promise.resolve();
+  const rename = refresh();
+  const edits = Array.from({ length: 40 }, refresh);
+  let done = false;
+  rename.then(() => { done = true; });
+  assert.equal(pending.length, 1);
+  pending[0].resolve('old');
+  await new Promise(setImmediate);
+  assert.equal(pending.length, 2);
+  assert.equal(done, false);
+  const last = refresh();
+  pending[1].resolve('renamed');
+  await new Promise(setImmediate);
+  assert.equal(pending.length, 3);
+  assert.equal(done, false);
+  pending[2].resolve('newest');
+  await Promise.all([first, rename, ...edits, last]);
+  assert.deepEqual(shown, ['newest']);
+  assert.ok(done);
+});
+
+test('A failed library scan does not block the next refresh', async () => {
+  let calls = 0;
+  const refresh = libraryRefresh(async () => {
+    if (++calls === 1) throw new Error('offline');
+  });
+  await assert.rejects(refresh(), /offline/);
+  await refresh();
+  assert.equal(calls, 2);
 });
