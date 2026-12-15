@@ -541,19 +541,48 @@ pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
 /// `.part` download beside them.
 pub const PART: &str = ".clip-part";
 
+// Keep root entries ahead of each app's, as the recovery pass expects.
+// Ordinary files need no path construction or extra directory probe.
+fn unfinished(folder: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let (mut parts, mut originals) = (Vec::new(), Vec::new());
+    let mut check = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let ends =
+            |suffix: &str| name[name.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix.as_bytes());
+        if ends(PART) {
+            parts.push(entry.path());
+        } else if ends(".mp4.orig") {
+            originals.push(entry.path());
+        }
+    };
+    let mut dirs = Vec::new();
+    for entry in entries(folder) {
+        check(&entry);
+        // Keep the existing directory check for links and unknown file types.
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    for dir in dirs {
+        for entry in entries(&dir) {
+            check(&entry);
+        }
+    }
+    (parts, originals)
+}
+
 /// Settles every replace that was waiting out its undo when clip last stopped: the trimmed clip
 /// stays and its original goes to the recycle bin, or the original comes back if the trimmed one
 /// never landed. A long recording cut off by a crash is rebuilt into a playable clip up to its last
 /// fragment; those are returned.
 pub fn settle(folder: &Path) -> Vec<PathBuf> {
-    let dirs = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
-    let dirs = std::iter::once(folder.to_path_buf()).chain(dirs.filter(|dir| dir.is_dir()));
-    let originals =
-        dirs.flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()));
+    let (parts, originals) = unfinished(folder);
     let lower = |path: &Path| path.to_string_lossy().to_ascii_lowercase();
-    let part = |path: &Path| lower(path).ends_with(PART);
-    let (parts, originals): (Vec<PathBuf>, Vec<PathBuf>) =
-        originals.filter(|path| part(path) || lower(path).ends_with(".mp4.orig")).partition(|path| part(path));
     // any other write cut off by a crash or power loss can't be played, its index is only written at the end
     let mut recovered = Vec::new();
     for part in parts {
@@ -650,6 +679,33 @@ mod tests {
     use super::*;
 
     const MIN: u64 = 60 * 1000;
+
+    #[test]
+    fn unfinished_matches_only_recovery_suffixes_at_the_first_two_levels() {
+        let root = std::env::temp_dir().join(format!("clip-unfinished-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(root.join("Game/deeper")).unwrap();
+        let files = [
+            "root.PNG.CLIP-PART",
+            "Game/é.Mp4.clip-part",
+            "root.MP4.OrIg",
+            "Game/c.mp4.orig",
+            "Game/deeper/too-deep.mp4.orig",
+            "a.mp4.part",
+            "b.mp4.orig.bak",
+            "b.png.orig",
+            "a.clip-part2",
+            "x",
+        ];
+        for file in files {
+            std::fs::write(root.join(file), b"fixture").unwrap();
+        }
+        let (parts, originals) = unfinished(&root);
+        assert_eq!(parts, [root.join(files[0]), root.join(files[1])]);
+        assert_eq!(originals, [root.join(files[2]), root.join(files[3])]);
+        assert!(files.iter().all(|f| root.join(f).is_file()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_start_clears_clip_s_own_unfinished_writes_and_brings_back_a_lost_original() {
