@@ -96,26 +96,46 @@
 
   let near = $state(false);
 
+  let modified: number | undefined;
+  let bytes: number | undefined;
+  let cancel: (() => void) | undefined;
+
+  function stopStill() {
+    cancel?.();
+    cancel = undefined;
+  }
+
+  // The card is keyed by path; a replacement at that path may need a new still.
+  $effect.pre(() => {
+    if (!near) return;
+    if (modified !== clip.modified || bytes !== clip.bytes) {
+      stopStill();
+      modified = clip.modified;
+      bytes = clip.bytes;
+      made = null;
+      failed = false;
+    }
+    if (clip.thumb) {
+      stopStill();
+    } else if (!made && !failed && !cancel) {
+      const { path, kind } = clip;
+      cancel = queueStill(
+        (task) => (kind === 'image' ? picture(path, task) : grab(path, task)),
+        (thumb) => (made = thumb),
+        () => (failed = true)
+      );
+    }
+  });
+
   function watch(node: HTMLElement) {
-    let cancel: (() => void) | undefined;
     const stop = watchStill(node, (visible) => {
       near = visible;
-      if (!visible) {
-        cancel?.();
-        cancel = undefined;
-      } else if (!shown && !failed && !cancel) {
-        const { path, kind } = clip;
-        cancel = queueStill(
-          (task) => (kind === 'image' ? picture(path, task) : grab(path, task)),
-          (thumb) => (made = thumb),
-          () => (failed = true)
-        );
-      }
+      if (!visible) stopStill();
     });
     return {
       destroy() {
         stop();
-        cancel?.();
+        stopStill();
       }
     };
   }
