@@ -10,8 +10,9 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'es2022',
-    // the app is one chunk, so there's nothing to preload; ceri has no relList, so vite's
-    // polyfill would watch every DOM insertion in the document for the window's whole life
-    modulePreload: { polyfill: false }
+    // the pages loaded later need only the entry chunk, which is already running, so there's
+    // nothing to preload; ceri has no relList, so vite's polyfill would watch every DOM insertion
+    // in the document for the window's whole life, and its helper would add <link>s to the head
+    modulePreload: false
   }
 });

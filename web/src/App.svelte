@@ -3,15 +3,11 @@
   import { appWindow, invoke, listen } from './host';
   import appIcon from '../../icons/icon-128.png';
   import { art } from './art.svelte';
-  import ClipPage from './Clip.svelte';
-  import Shot from './Shot.svelte';
   import Clips from './Clips.svelte';
   import Games from './Games.svelte';
   import Home from './Home.svelte';
   import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
-  import Preferences from './Preferences.svelte';
-  import Tour from './Tour.svelte';
   import Smaller from './Smaller.svelte';
   import { ACTIONS, chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, size, withEdits, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
@@ -30,6 +26,17 @@
     ['week', 'Last 7 days'],
     ['images', 'Screenshots and GIFs']
   ];
+
+  // a window left on Home never shows these, so their code is only read in when one first opens;
+  // from then on they mount as soon as they're asked for
+  function later<T>(load: () => Promise<{ default: T }>) {
+    let component: T | undefined;
+    return () => component ?? load().then((module) => (component = module.default));
+  }
+  const clipPage = later(() => import('./Clip.svelte'));
+  const shot = later(() => import('./Shot.svelte'));
+  const preferences = later(() => import('./Preferences.svelte'));
+  const tour = later(() => import('./Tour.svelte'));
 
   const win = appWindow;
   let area = $state<Area>('home');
@@ -492,7 +499,9 @@
   </nav>
 
   {#if area === 'settings'}
-    <Preferences {first} {used} {status} count={ours.filter((clip) => clip.kind === 'clip').length} bind:page onapplied={applied} />
+    {#await preferences() then Preferences}
+      <Preferences {first} {used} {status} count={ours.filter((clip) => clip.kind === 'clip').length} bind:page onapplied={applied} />
+    {/await}
   {:else}
     {#if sided}<aside class="side">
       <div class="side-list">
@@ -525,8 +534,9 @@
       {#if current}
         {#key current.path}
           {#if current.kind === 'image'}
-            <Shot clip={current} prev={step.prev} next={step.next} onopen={open} onclose={close} />
+            {#await shot() then Shot}<Shot clip={current} prev={step.prev} next={step.next} onopen={open} onclose={close} />{/await}
           {:else}
+          {#await clipPage() then ClipPage}
           <ClipPage
             clip={current}
             rewind={current.path === rewound}
@@ -540,6 +550,7 @@
               opened = to;
             }}
           />
+          {/await}
           {/if}
         {/key}
       {:else}
@@ -633,7 +644,7 @@
   {/if}
 </div>
 
-{#if first}<Tour ondone={applied} />{/if}
+{#if first}{#await tour() then Tour}<Tour ondone={applied} />{/await}{/if}
 
 <div class="toasts" role="status">
   {#each toasts as toast (toast.id)}
