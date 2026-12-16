@@ -159,12 +159,43 @@
     if (!document.querySelector('dialog[open], [role="dialog"]')) card(path)?.focus({ preventScroll: true });
   });
 
+  // the list takes the cards' clicks, focus, hover and drags, so a card holds no handlers of its own
+  const cardOf = (e: Event) => (e.target as Element).closest<HTMLElement>('[role="option"]');
+
+  function click(e: MouseEvent) {
+    const path = cardOf(e)?.dataset.path;
+    const clip = clips.find((c) => c.path === path);
+    if (!clip) return;
+    if (picked.length > 0 || e.shiftKey || e.ctrlKey) pick(clip, e.shiftKey);
+    else onopen(clip, clips);
+  }
+
+  function over(e: PointerEvent) {
+    const path = cardOf(e)?.dataset.path;
+    if (path) hovered = path;
+  }
+
+  function out(e: PointerEvent) {
+    const card = cardOf(e);
+    // a move between the parts of one card stays over it
+    if (card && hovered === card.dataset.path && !(e.relatedTarget instanceof Node && card.contains(e.relatedTarget))) hovered = null;
+  }
+
+  function drag(e: DragEvent) {
+    const path = cardOf(e)?.dataset.path;
+    if (!path) return;
+    // windows runs the drag, so the files land in explorer, chats and browsers as real files
+    e.preventDefault();
+    const paths = selected.has(path) ? picked.map((c) => c.path) : [path];
+    invoke('drag_out', { paths }).catch((err) => say(String(err), true));
+  }
+
   function vertical(from: HTMLElement, index: number, dir: 1 | -1, far = 0): HTMLElement {
     return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far, index);
   }
 
   function keys(e: KeyboardEvent) {
-    const el = (e.target as HTMLElement).closest<HTMLElement>('[role="option"]');
+    const el = cardOf(e);
     if (!el) return;
     const path = el.dataset.path;
     const i = clips.findIndex((c) => c.path === path);
@@ -266,6 +297,11 @@
   bind:this={box}
   onkeydown={keys}
   onwheel={wheel}
+  onclick={click}
+  onfocusin={(e) => (focused = cardOf(e)?.dataset.path ?? focused)}
+  onpointerover={over}
+  onpointerout={out}
+  ondragstart={drag}
 >
   {#each sessions as session, n (session[0].path)}
     {@const tab = !grouped || stop?.session === session[0].session ? stop?.path : undefined}
@@ -306,7 +342,6 @@
       <ul class="grid" class:picking role="presentation">
         {#each session as clip (clip.path)}
           {@const chosen = selected.has(clip.path)}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
           <li
             class="clip"
             class:picked={chosen}
@@ -316,24 +351,10 @@
             data-path={clip.path}
             use:nearby={clip.path}
             draggable="true"
-            ondragstart={(e) => {
-              // windows runs the drag, so the files land in explorer, chats and browsers as real files
-              e.preventDefault();
-              const paths = selected.has(clip.path) ? picked.map((c) => c.path) : [clip.path];
-              invoke('drag_out', { paths }).catch((err) => say(String(err), true));
-            }}
-            onfocus={() => (focused = clip.path)}
-            onpointerenter={() => (hovered = clip.path)}
-            onpointerleave={() => hovered === clip.path && (hovered = null)}
-            onclick={(e) => (picked.length > 0 || e.shiftKey || e.ctrlKey ? pick(clip, e.shiftKey) : onopen(clip, clips))}
           >
             <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
             <span class="clip-name">{title(clip)}</span>
-            {#if !near[clip.path]}
-              <!-- only what sets the card's height, the still's box and the line under it -->
-              {#if !view.list && !grouped}{@render sub(clip)}{/if}
-              <div class="thumb"></div>
-            {:else}
+            {#if near[clip.path]}
               {#if view.list}
                 {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
                 <span class="clip-cell">{when(clip)}</span>
@@ -372,8 +393,18 @@
               >
                 <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
               </span>
+              {#if clip.starred}<span class="spoken">, starred</span>{/if}
+            {:else if clip.starred}
+              <!-- far from view, only what sets the card's height, the line under it and the still's box, and the star a screen reader names -->
+              {#if !view.list && !grouped}{@render sub(clip)}{/if}
+              <div class="thumb"></div>
+              <span class="spoken">, starred</span>
+            {:else if !view.list && !grouped}
+              {@render sub(clip)}
+              <div class="thumb"></div>
+            {:else}
+              <div class="thumb"></div>
             {/if}
-            {#if clip.starred}<span class="spoken">, starred</span>{/if}
           </li>
         {/each}
       </ul>
