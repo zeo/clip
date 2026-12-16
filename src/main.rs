@@ -30,7 +30,8 @@ use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, MonitorFromPoint, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::Media::MediaFoundation::*;
@@ -223,7 +224,7 @@ fn prepare(options: &Options, target: Target) -> std::result::Result<Prepared, S
         options.filter,
         choice.name
     );
-    let pipeline = capture::Pipeline::new(&gpu, display, format, options.filter)
+    let pipeline = capture::Pipeline::new(&gpu, display, size, format, options.filter)
         .map_err(|e| format!("can't convert frames: {e}"))?;
     let encoder = encode::Encoder::open(&choice, &gpu.device, format, encode::Purpose::Capture)
         .map_err(|e| format!("can't open the encoder: {e}"))?;
@@ -616,6 +617,13 @@ fn self_test(mut say: impl FnMut(String)) -> Result<()> {
             say!("FAIL scale: {}", e.message())
         }
     }
+    match check_direct(&gpu) {
+        Ok(report) => say!("ok   direct: {report}"),
+        Err(e) => {
+            failures += 1;
+            say!("FAIL direct: {}", e.message())
+        }
+    }
     let lanes = [tone(440.0).map_err(at("audio lane"))?, tone(660.0).map_err(at("audio lane"))?];
     for (case, codec, hdr) in
         [("sdr", Codec::H264, false), ("tonemap", Codec::H264, true), ("hdr10", Codec::Hdr10, true)]
@@ -631,8 +639,8 @@ fn self_test(mut say: impl FnMut(String)) -> Result<()> {
             let path = dir.join(format!("{case}-{kind}.mp4"));
             let outcome = (|| -> Result<(Streams, Option<i64>)> {
                 let display = if hdr { TEST_DISPLAY } else { SDR_DISPLAY };
-                let mut pipeline =
-                    capture::Pipeline::new(&gpu, display, format, hdr::Filter::Area).map_err(at("pipeline"))?;
+                let mut pipeline = capture::Pipeline::new(&gpu, display, (800, 600), format, hdr::Filter::Area)
+                    .map_err(at("pipeline"))?;
                 let mut encoder = encode::Encoder::open(&choice, &gpu.device, format, encode::Purpose::Capture)
                     .map_err(at("open"))?;
                 // the long buffer's files, so the clip comes back from disk
@@ -791,7 +799,8 @@ fn check_tape(
         .ok_or_else(|| fail(format!("no {codec:?} encoder")))?;
     let hdr = codec == Codec::Hdr10;
     let display = if hdr { TEST_DISPLAY } else { SDR_DISPLAY };
-    let mut pipeline = capture::Pipeline::new(gpu, display, format, hdr::Filter::Area).map_err(at("pipeline"))?;
+    let mut pipeline =
+        capture::Pipeline::new(gpu, display, (800, 600), format, hdr::Filter::Area).map_err(at("pipeline"))?;
     let mut encoder =
         encode::Encoder::open(&choice, &gpu.device, format, encode::Purpose::Capture).map_err(at("open"))?;
     let mut video = Vec::new();
@@ -972,6 +981,54 @@ fn check_scale(gpu: &capture::Gpu) -> Result<String> {
     }
 }
 
+/// A frame at the encode size skips the scaler, and has to reach the encoder as the same picture does
+/// through it, which it takes from a wider texture with the picture in its corner.
+fn check_direct(gpu: &capture::Gpu) -> Result<String> {
+    let mut report = Vec::new();
+    let mut good = true;
+    let cases = [
+        ("sdr", Codec::H264, false),
+        ("tonemap", Codec::H264, true),
+        ("hdr10", Codec::Hdr10, true),
+        ("sdr into hdr10", Codec::Hdr10, false),
+    ];
+    for (case, codec, hdr) in cases {
+        let format = Format { width: 64, height: 64, fps: 30, bitrate: 1_000_000, codec };
+        let display = if hdr || codec == Codec::Hdr10 { TEST_DISPLAY } else { SDR_DISPLAY };
+        let mut pipeline = capture::Pipeline::new(gpu, display, (64, 64), format, hdr::Filter::Area)?;
+        let source = pattern(&gpu.device, 64, 64, 0, hdr)?;
+        let (bytes, pitch) = read_texture(gpu, &source)?;
+        let (texel, pixels) = if hdr { (8, DXGI_FORMAT_R16G16B16A16_FLOAT) } else { (4, DXGI_FORMAT_B8G8R8A8_UNORM) };
+        let wide: Vec<u8> = bytes
+            .chunks(pitch)
+            .take(64)
+            .flat_map(|row| row[..64 * texel].iter().copied().chain(std::iter::repeat_n(0, 8 * texel)))
+            .collect();
+        let wide = upload(&gpu.device, 72, 64, pixels, &wide)?;
+        let direct = read_texture(gpu, &pipeline.convert(&source, (64, 64), format.fps)?)?;
+        let scaled = read_texture(gpu, &pipeline.convert(&wide, (64, 64), format.fps)?)?;
+        // both planes' rows, in the codes the encoder gets: p010 keeps 10 bits at the top of each 16
+        let samples = |(bytes, pitch): &(Vec<u8>, usize)| -> Vec<u32> {
+            let rows = bytes.chunks(*pitch).take(96);
+            match codec {
+                Codec::Hdr10 => rows
+                    .flat_map(|row| row[..128].chunks(2).map(|s| u16::from_le_bytes([s[0], s[1]]) as u32 >> 6))
+                    .collect(),
+                Codec::H264 => rows.flat_map(|row| row[..64].iter().map(|&b| b as u32)).collect(),
+            }
+        };
+        let off = samples(&direct).iter().zip(&samples(&scaled)).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(u32::MAX);
+        good &= off <= 1;
+        report.push(format!("{case} off by {off}"));
+    }
+    let report = report.join(", ");
+    if good {
+        Ok(report)
+    } else {
+        Err(windows::core::Error::new(E_SELF_TEST, report))
+    }
+}
+
 /// Runs the hdr pattern through the tonemap and the PQ pass and reads back the values that matter:
 /// sdr grey keeps its value, a 250 nit highlight lands below clipping, the panel peak reaches white,
 /// and in hdr10 grey and peak sit at their PQ codes with neutral chroma. Plain sRGB grey, as frames
@@ -1023,12 +1080,13 @@ fn pq(nits: f32) -> f32 {
     ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
 }
 
-/// Copies a texture to the CPU and returns its rows (both planes for P010) with the row pitch.
+/// Copies a texture to the CPU and returns its rows (both planes for P010 and NV12) with the row pitch.
 fn read_texture(gpu: &capture::Gpu, texture: &ID3D11Texture2D) -> Result<(Vec<u8>, usize)> {
     unsafe {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
-        let rows = if desc.Format == DXGI_FORMAT_P010 { desc.Height * 3 / 2 } else { desc.Height } as usize;
+        let two_planes = desc.Format == DXGI_FORMAT_P010 || desc.Format == DXGI_FORMAT_NV12;
+        let rows = if two_planes { desc.Height * 3 / 2 } else { desc.Height } as usize;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;

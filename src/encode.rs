@@ -642,7 +642,8 @@ mod tests {
         let format = Format { width: 1280, height: 720, fps: 30, bitrate: 4_000_000, codec: Codec::Hdr10 };
         let choice = encoders(Codec::Hdr10, Some(gpu.adapter)).unwrap().into_iter().find(|c| c.hardware).unwrap();
         let mut pipeline =
-            crate::capture::Pipeline::new(&gpu, crate::TEST_DISPLAY, format, crate::hdr::Filter::Area).unwrap();
+            crate::capture::Pipeline::new(&gpu, crate::TEST_DISPLAY, (800, 600), format, crate::hdr::Filter::Area)
+                .unwrap();
         let source = crate::pattern(&gpu.device, 800, 600, 0, true).unwrap();
         for round in 0..300 {
             let mut encoder = Encoder::open(&choice, &gpu.device, format, Purpose::Capture)

@@ -297,8 +297,14 @@ impl Converter {
 /// for h.264 FP16 frames are tonemapped and the video processor turns BGRA into NV12 one to one, and
 /// for hdr10 both formats go to P010, sdr frames with their white at the display's sdr white level.
 /// The display can switch hdr on or off mid recording, so each frame is converted by its own format.
+/// A frame already at the encode size skips the resampling, which at 1:1 only copies it, so a capture
+/// at the encode size never builds the scaler or its two frame sized textures.
 pub struct Pipeline {
-    scaler: Scaler,
+    scaler: Option<Scaler>,
+    filter: Filter,
+    device: ID3D11Device,
+    /// what the scaler writes: FP16 for the PQ pass, BGRA for the video processor
+    middle: DXGI_FORMAT,
     output: (u32, u32),
     encode: Encode,
     pub display: Display,
@@ -314,7 +320,8 @@ enum Encode {
 const REFERENCE_WHITE: f32 = 203.0;
 
 impl Pipeline {
-    pub fn new(gpu: &Gpu, display: Display, format: Format, filter: Filter) -> Result<Self> {
+    /// `input` is the capture's size, and a capture that needs scaling from the start gets its scaler now.
+    pub fn new(gpu: &Gpu, display: Display, input: (u32, u32), format: Format, filter: Filter) -> Result<Self> {
         let output = (format.width, format.height);
         let (encode, middle) = match format.codec {
             Codec::Hdr10 => {
@@ -336,7 +343,8 @@ impl Pipeline {
                 DXGI_FORMAT_B8G8R8A8_UNORM,
             ),
         };
-        Ok(Self { scaler: Scaler::new(&gpu.device, filter, output, middle)?, output, encode, display })
+        let scaler = (input != output).then(|| Scaler::new(&gpu.device, filter, output, middle)).transpose()?;
+        Ok(Self { scaler, filter, device: gpu.device.clone(), middle, output, encode, display })
     }
 
     /// Takes on a new display state: the tonemap follows it, and hdr10 keeps the last hdr sdr white.
@@ -355,16 +363,23 @@ impl Pipeline {
         unsafe { frame.GetDesc(&mut desc) };
         let hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let output = self.output;
+        let direct = (desc.Width, desc.Height) == output && content == output;
+        if !direct && self.scaler.is_none() {
+            self.scaler = Some(Scaler::new(&self.device, self.filter, output, self.middle)?);
+        }
         let dest = letterbox(content, output);
+        let mut scale = |frame: &ID3D11Texture2D| match self.scaler.as_mut().filter(|_| !direct) {
+            Some(scaler) => scaler.apply(frame, content, dest),
+            None => Ok(frame.clone()),
+        };
         match &mut self.encode {
             Encode::Hdr10(pq, white) => {
-                let scaled = self.scaler.apply(frame, content, dest)?;
                 let full = RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 };
-                pq.convert(&scaled, output, full, (!hdr).then_some(*white))
+                pq.convert(&scale(frame)?, output, full, (!hdr).then_some(*white))
             }
             Encode::Sdr(tonemap, converter) => {
                 let frame = if hdr { tonemap.apply(frame)? } else { frame.clone() };
-                converter.convert(&self.scaler.apply(&frame, content, dest)?, output, fps)
+                converter.convert(&scale(&frame)?, output, fps)
             }
         }
     }
