@@ -20,6 +20,11 @@
     steps.push(() => key('1'));
     for (let y = 0; y <= 21000; y += 300) steps.push(() => document.querySelector('.view')?.scrollTo(0, y));
   }
+  // every clip of the library on one page, as Library's All clips shelf shows it
+  if (window.__all) {
+    steps.push(() => key('2'));
+    steps.push(() => [...document.querySelectorAll('.side-item')].find((item) => item.textContent.includes('All clips'))?.click());
+  }
   let at = 600;
   for (const step of steps) { setTimeout(step, at); at += 150; }
 })();

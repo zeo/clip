@@ -3,6 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
   import { pickRange, verticalCard } from './navigation';
+  import { watchStill } from './stills';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
 
@@ -49,6 +50,22 @@
   const joinable = $derived(picked.length > 1 && picked.every((clip) => clip.kind === 'clip'));
   let joining = $state<number | null>(null);
   const stop = $derived(clips.find((clip) => clip.path === focused) ?? clips[0]);
+
+  // a card far from the viewport keeps its place, name and size but nothing else, so a library
+  // of thousands lays out and holds a few elements a card instead of a dozen
+  const near = $state<Record<string, true>>({});
+  function nearby(node: HTMLElement, path: string) {
+    const stop = watchStill(node, (visible) => {
+      if (visible) near[path] = true;
+      else delete near[path];
+    });
+    return {
+      destroy() {
+        stop();
+        delete near[path];
+      }
+    };
+  }
 
   // Only cards in the previous and current sessions need to react to
   // a pointer move. Look up by path so regrouping keeps the same preview.
@@ -212,6 +229,8 @@
   }
 </script>
 
+{#snippet sub(clip: Clip)}<span class="clip-sub">{showApp ? `${clip.app}, ` : ''}{when(clip)}</span>{/snippet}
+
 {#if view.list}
   <div class="list-head" class:bare={!showApp} role="toolbar" aria-label="Sort by">
     <span></span>
@@ -259,26 +278,28 @@
           <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
         </div>
         {#if session.length > 1}
-          {@const from = Math.min(...session.map(start))}
-          {@const whole = Math.max(session[0].modified - from, 1)}
           <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
           <div class="timeline" aria-hidden="true">
-            {#each session as clip (clip.path)}
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <span
-                class="timeline-clip"
-                class:on={preview === clip.path}
-                class:starred={clip.starred}
-                style:left="{((start(clip) - from) / whole) * 100}%"
-                style:width="{((clip.seconds * 1000) / whole) * 100}%"
-                title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
-                onpointerenter={() => (hovered = clip.path)}
-                onpointerleave={() => hovered === clip.path && (hovered = null)}
-                onclick={() => onopen(clip, clips)}
-              >
-                {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
-              </span>
-            {/each}
+            {#if near[session[0].path]}
+              {@const from = Math.min(...session.map(start))}
+              {@const whole = Math.max(session[0].modified - from, 1)}
+              {#each session as clip (clip.path)}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <span
+                  class="timeline-clip"
+                  class:on={preview === clip.path}
+                  class:starred={clip.starred}
+                  style:left="{((start(clip) - from) / whole) * 100}%"
+                  style:width="{((clip.seconds * 1000) / whole) * 100}%"
+                  title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
+                  onpointerenter={() => (hovered = clip.path)}
+                  onpointerleave={() => hovered === clip.path && (hovered = null)}
+                  onclick={() => onopen(clip, clips)}
+                >
+                  {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
+                </span>
+              {/each}
+            {/if}
           </div>
         {/if}
       {/if}
@@ -293,6 +314,7 @@
             aria-selected={chosen}
             tabindex={clip.path === tab ? 0 : -1}
             data-path={clip.path}
+            use:nearby={clip.path}
             draggable="true"
             ondragstart={(e) => {
               // windows runs the drag, so the files land in explorer, chats and browsers as real files
@@ -307,45 +329,51 @@
           >
             <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
             <span class="clip-name">{title(clip)}</span>
-            {#if view.list}
-              {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
-              <span class="clip-cell">{when(clip)}</span>
-              <span class="clip-cell mono">{clip.kind === 'clip' ? clock(clip.seconds) : ''}</span>
-              <span class="clip-cell mono">{size(clip.bytes)}</span>
-              <span class="clip-cell mono">{#if clip.marks.length}{clip.marks.length}<span class="spoken"> marks</span>{/if}</span>
+            {#if !near[clip.path]}
+              <!-- only what sets the card's height, the still's box and the line under it -->
+              {#if !view.list && !grouped}{@render sub(clip)}{/if}
+              <div class="thumb"></div>
             {:else}
-              <span class="clip-meta mono">
-                {#if clip.marks.length}<span class="clip-marks"><span aria-hidden="true">◆</span>{clip.marks.length}<span class="spoken"> marks</span></span>{/if}
-                {#if clip.source}<span class="clip-source" title="In {clip.source}'s folder, clip only reads it">{clip.source}</span>{/if}
-                <span class="clip-size">{size(clip.bytes)}</span>
+              {#if view.list}
+                {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
+                <span class="clip-cell">{when(clip)}</span>
+                <span class="clip-cell mono">{clip.kind === 'clip' ? clock(clip.seconds) : ''}</span>
+                <span class="clip-cell mono">{size(clip.bytes)}</span>
+                <span class="clip-cell mono">{#if clip.marks.length}{clip.marks.length}<span class="spoken"> marks</span>{/if}</span>
+              {:else}
+                <span class="clip-meta mono">
+                  {#if clip.marks.length}<span class="clip-marks"><span aria-hidden="true">◆</span>{clip.marks.length}<span class="spoken"> marks</span></span>{/if}
+                  {#if clip.source}<span class="clip-source" title="In {clip.source}'s folder, clip only reads it">{clip.source}</span>{/if}
+                  <span class="clip-size">{size(clip.bytes)}</span>
+                </span>
+                {#if !grouped}{@render sub(clip)}{/if}
+              {/if}
+              <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && preview === clip.path} />
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <span
+                class="pick"
+                aria-hidden="true"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  pick(clip, e.shiftKey);
+                }}
+              >
+                <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
               </span>
-              {#if !grouped}<span class="clip-sub">{showApp ? `${clip.app}, ` : ''}{when(clip)}</span>{/if}
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <span
+                class="star"
+                class:on={clip.starred}
+                aria-hidden="true"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  star([clip.path], !clip.starred);
+                }}
+              >
+                <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
+              </span>
             {/if}
-            <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && preview === clip.path} />
             {#if clip.starred}<span class="spoken">, starred</span>{/if}
-            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <span
-              class="pick"
-              aria-hidden="true"
-              onclick={(e) => {
-                e.stopPropagation();
-                pick(clip, e.shiftKey);
-              }}
-            >
-              <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
-            </span>
-            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <span
-              class="star"
-              class:on={clip.starred}
-              aria-hidden="true"
-              onclick={(e) => {
-                e.stopPropagation();
-                star([clip.path], !clip.starred);
-              }}
-            >
-              <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
-            </span>
           </li>
         {/each}
       </ul>

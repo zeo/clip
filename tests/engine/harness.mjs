@@ -3,11 +3,11 @@
 // With <stills> 1, the first 256 clips' 640 px stills are real pictures (still.jpg, one hard link
 // each, so each is decoded as the different file it would be), served from the app's own origin.
 // Only 256, as ceri-engine reads the whole asset root into memory, which would hide the stills.
-// driver.js then also scrolls Home over them.
-// usage: node harness.mjs <dist> <out> <clips> [stills]
+// driver.js then also scrolls Home over them. With <all> 1, driver.js ends on Library, All clips.
+// usage: node harness.mjs <dist> <out> <clips> [stills] [all]
 import fs from 'node:fs';
 import path from 'node:path';
-const [dist, out, count, stills] = process.argv.slice(2);
+const [dist, out, count, stills, all] = process.argv.slice(2);
 fs.rmSync(out, { recursive: true, force: true });
 fs.cpSync(dist, out, { recursive: true });
 const n = Number(count);
@@ -65,4 +65,8 @@ if (stills === '1') {
   for (let i = 0; i < Math.min(n, 256); i++) fs.linkSync(still, path.join(thumbs, `${i}-640.jpg`));
   const page = path.join(out, 'index.html');
   fs.writeFileSync(page, fs.readFileSync(page, 'utf8').replace('<script src="/driver.js">', '<script>window.__stills = true;</script><script src="/driver.js">'));
+}
+if (all === '1') {
+  const page = path.join(out, 'index.html');
+  fs.writeFileSync(page, fs.readFileSync(page, 'utf8').replace('<script src="/driver.js">', '<script>window.__all = true;</script><script src="/driver.js">'));
 }

@@ -351,7 +351,7 @@ input[type="range"]:focus-visible { outline-offset: 2px; }
 .listing .clip:hover { background: var(--bg-up); }
 .listing .clip.picked { background: var(--grad-picked); }
 .listing .clip:focus-visible { outline-offset: -2px; }
-.listing .thumb { order: -1; grid-column: auto; }
+.listing .thumb { order: -1; grid-column: 2; }
 .listing .pick { order: -2; }
 .listing .pick, .listing .star { position: static; width: 20px; height: 20px; }
 .listing .clip-name { padding-left: 0; }
