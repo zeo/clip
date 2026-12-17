@@ -19,6 +19,7 @@ use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSI
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
 };
@@ -54,7 +55,12 @@ const WM_HOLD: u32 = WM_APP + 2;
 const WM_PAUSE: u32 = WM_APP + 3;
 // a game reported a big play, waiting in the plays channel
 const WM_PLAY: u32 = WM_APP + 4;
+// the window closed
+const WM_CLOSED: u32 = WM_APP + 5;
 const RECORDER_MS: u32 = 250;
+// a closed window's teardown still touches pages after ceri's own trims, so this long after
+// it closes the working set is trimmed once more
+const SETTLED_MS: u32 = 10_000;
 const WAITING: &str = "waiting for a game";
 const PAUSED: &str = "paused";
 const SAVE: usize = 1;
@@ -380,6 +386,7 @@ fn serve(restarted: bool) -> Result<(), String> {
         .on_closed(|_, _| {
             if let Ok(shared) = shared() {
                 post(shared.recorder, WM_HOLD, 0);
+                post(shared.recorder, WM_CLOSED, 0);
             }
         })
         // a long recording only plays once it's closed, so quitting closes it first
@@ -861,6 +868,7 @@ fn record(
     let (bound, held, paused) = (RefCell::new(Vec::<Bound>::new()), Cell::new(false), Cell::new(false));
     let tray = app.tray().expect("the tray is made before clip starts");
     let taping_since = Cell::new(0u64);
+    let settling = Cell::new(0usize);
     let rebind = || {
         let mut bound = bound.borrow_mut();
         for id in HOTKEY..HOTKEY + bound.len() {
@@ -1161,6 +1169,13 @@ fn record(
             continue;
         }
         if msg.message == WM_TIMER {
+            if settling.get() != 0 && msg.wParam.0 == settling.get() {
+                let _ = unsafe { KillTimer(None, settling.take()) };
+                if app.windows().is_some_and(|windows| windows.state("main").is_none()) {
+                    let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+                }
+                continue;
+            }
             // KillTimer doesn't remove a tick already in the queue.
             if msg.wParam.0 != timer {
                 continue;
@@ -1213,6 +1228,13 @@ fn record(
                 }
                 rebind();
                 report(&current);
+                None
+            }
+            WM_CLOSED => {
+                if settling.get() != 0 {
+                    let _ = unsafe { KillTimer(None, settling.get()) };
+                }
+                settling.set(unsafe { SetTimer(None, 0, SETTLED_MS, None) });
                 None
             }
             WM_PAUSE => {
