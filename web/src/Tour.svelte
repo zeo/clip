@@ -36,7 +36,7 @@
 
   // skipping applies what clip started with, which writes the settings file so the tour stays away next time
   async function finish(settings: Settings | null) {
-    if (!settings) return;
+    if (busy || !settings) return;
     busy = true;
     error = '';
     try {
