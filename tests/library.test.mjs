@@ -425,6 +425,26 @@ test('Narrowed search preserves each shelf and sort across typing, backspacing a
   }
 });
 
+test('Equivalent search edits reuse the displayed rows only while the same cutoff applies', (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const a = clip('Racing final', now), edge = clip('Racing', now - 7 * 864e5);
+  const all = librarySearch([a, edge], 'all', 'newest');
+  const matched = all('racing');
+  assert.equal(all(' RACING '), matched);
+  assert.notEqual(all('racing f'), matched);
+  const empty = all('not present');
+  assert.equal(all('NOT PRESENT '), empty);
+  const week = librarySearch([a, edge], 'week', 'newest');
+  const first = week('rac');
+  assert.deepEqual(first, [a, edge]);
+  assert.equal(week('RAC '), first);
+  t.mock.timers.tick(1);
+  assert.deepEqual(week('RAC '), [a]);
+  t.mock.timers.setTime(now);
+  assert.deepEqual(week(' rac '), [a, edge]);
+});
+
 test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
   const now = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });

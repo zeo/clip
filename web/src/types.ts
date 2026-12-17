@@ -370,6 +370,9 @@ export function librarySearch(clips: readonly Clip[], show: Query['show'], sort:
   return (search: string): Clip[] => {
     const words = search.trim().toLowerCase();
     const since = shelfStarts()[show];
+    // Case edits and a trailing space don't change the visible list. Keep its identity
+    // unless the date boundary moved, even if the normalized query is the same.
+    if (previous && words === phrase && since === cutoff) return previous;
     previous = previous && since >= cutoff && words.includes(phrase)
       ? previous.filter((clip) => clip.modified >= since && matches(clip, words))
       : choose(clips, { show, sort, search }, since);
