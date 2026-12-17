@@ -39,16 +39,32 @@ class Bytes {
   view = () => this.data.subarray(0, this.length);
 }
 
-export async function gif(src: string, cut: Cut, progress: (pct: number) => void, cancelled: () => boolean) {
+export type GifTask = { cancelled: boolean; interrupt?: () => void };
+
+// Each export owns its media element. A stalled load or seek must not need
+// another media event before Cancel can release the player.
+const tasks = new WeakMap<HTMLVideoElement, GifTask>();
+
+export function cancelGif(task: GifTask) {
+  task.cancelled = true;
+  task.interrupt?.();
+}
+
+export async function gif(src: string, cut: Cut, progress: (pct: number) => void, control: (() => boolean) | GifTask) {
+  const task = typeof control === 'function' ? undefined : control;
+  const cancelled = typeof control === 'function' ? control : () => control.cancelled;
   const video = document.createElement('video');
   video.crossOrigin = 'anonymous';
   video.muted = true;
   video.preload = 'auto';
-  video.src = src;
+  if (task) tasks.set(video, task);
   try {
-    await new Promise((done, fail) => {
-      video.onloadeddata = done;
+    if (cancelled()) throw CANCELLED;
+    await new Promise<void>((done, fail) => {
+      if (task) task.interrupt = () => fail(CANCELLED);
+      video.onloadeddata = () => done();
       video.onerror = () => fail("couldn't open the clip");
+      video.src = src;
     });
     const last = RUNGS.length - 1;
     const rate = (r: (typeof RUNGS)[number]) => r.fps * r.edge * r.edge;
@@ -72,6 +88,11 @@ export async function gif(src: string, cut: Cut, progress: (pct: number) => void
       rung = smaller === -1 ? last : smaller;
     }
   } finally {
+    if (task) {
+      task.interrupt = undefined;
+      tasks.delete(video);
+    }
+    video.onloadeddata = video.onseeked = video.onerror = null;
     video.removeAttribute('src');
     video.load();
   }
@@ -261,6 +282,8 @@ async function encode(
 
 function seek(video: HTMLVideoElement, t: number) {
   return new Promise<void>((done, fail) => {
+    const task = tasks.get(video);
+    if (task) task.interrupt = () => fail(CANCELLED);
     video.onseeked = () => done();
     video.onerror = () => fail("couldn't read the clip");
     video.currentTime = t;

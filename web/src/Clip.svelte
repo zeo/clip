@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { appWindow, fileSrc, invoke, listen } from './host';
-  import { CANCELLED, LONGEST, gif } from './gif';
+  import { CANCELLED, LONGEST, cancelGif, gif, type GifTask } from './gif';
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
   import { preparePlayers } from './players';
@@ -75,7 +75,7 @@
   let middle = $state(0.5);
   let replace = $state(false);
   let animated = $state(false);
-  let halted = false;
+  let gifTask: GifTask = { cancelled: false };
   let progress = $state<number | null>(null);
   // bumped when the file under the player changes, so the webview fetches it again
   let version = $state(0);
@@ -374,7 +374,6 @@
     const before = $state.snapshot(clip.marks);
     const replacing = replace && !animated;
     progress = 0;
-    halted = false;
     const heard = animated ? () => {} : await listen<number>('export-progress', (e) => (progress = e.payload));
     const out = await act('export', async () => {
       if (!animated) {
@@ -382,7 +381,8 @@
         return invoke<string>('export', args);
       }
       const cut = { start, end, middle: portrait ? middle : null, fit };
-      const bytes = await gif(source, cut, (pct) => (progress = pct), () => halted);
+      gifTask = { cancelled: false };
+      const bytes = await gif(source, cut, (pct) => (progress = pct), gifTask);
       return invoke<string>('save_frame', bytes, { headers: { clip: encodeURIComponent(path), at: String(start) } });
     }).finally(() => (heard(), (progress = null)));
     if (error === CANCELLED) {
@@ -843,7 +843,7 @@
           <span class="meter" role="progressbar" aria-label="Export" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
             <span style:width="{progress}%"></span>
           </span>
-          <button class="gel" onclick={() => (animated ? (halted = true) : invoke('cancel_export'))}>Cancel</button>
+          <button class="gel" onclick={() => (animated ? cancelGif(gifTask) : invoke('cancel_export'))}>Cancel</button>
         </div>
       {/if}
       <button class="gel default wide" disabled={busy !== '' || long || unready} onclick={exportCut}>

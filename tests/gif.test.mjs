@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { gif } from '../web/src/gif.ts';
+import { CANCELLED, cancelGif, gif } from '../web/src/gif.ts';
 
 import { encodeGif as encodeWith } from './fixtures/gif.mjs';
 
@@ -16,6 +16,71 @@ async function exportGif(start, end, options) {
   for (let i = data.indexOf(control); i >= 0; i = data.indexOf(control, i + 8)) delays.push(data.readUInt16LE(i + 4));
   return { delays, progress };
 }
+
+test('Cancelling a GIF interrupts a stalled load or seek without waiting for another media event', async (t) => {
+  const old = globalThis.document;
+  t.after(() => old === undefined ? delete globalThis.document : (globalThis.document = old));
+  for (const stage of ['load', 'seek', 'already stopped', 'load error', 'seek error', 'throw on source']) {
+    const task = { cancelled: stage === 'already stopped' };
+    const progress = [];
+    let clears = 0, loads = 0, sought = 0, requests = 0;
+    const video = {
+      videoWidth: 1, videoHeight: 1,
+      set src(_) {
+        requests++;
+        if (stage === 'throw on source') throw new Error('source setter');
+        if (stage === 'load error') this.onerror();
+        else if (stage !== 'load') this.onloadeddata(); // the media can already be ready
+      },
+      set currentTime(_) {
+        sought++;
+        if (stage === 'seek error') this.onerror();
+      },
+      removeAttribute() { clears++; },
+      load() { loads++; }
+    };
+    globalThis.document = { createElement: (tag) => tag === 'video' ? video : { getContext: () => ({}) } };
+    const result = gif('generated.mp4', { start: 0, end: 1, middle: null, fit: 0 }, (p) => progress.push(p), task);
+    await Promise.resolve();
+    if (stage === 'load' || stage === 'seek') {
+      assert.equal(typeof task.interrupt, 'function');
+      cancelGif(task);
+      cancelGif(task); // idempotent and detached
+    }
+    const error = await result.then(() => null, (reason) => String(reason));
+    assert.equal(error, stage === 'load error' ? "couldn't open the clip"
+      : stage === 'seek error' ? "couldn't read the clip"
+      : stage === 'throw on source' ? 'Error: source setter' : CANCELLED);
+    assert.deepEqual([requests, sought], [stage === 'already stopped' ? 0 : 1, stage.startsWith('seek') ? 1 : 0]);
+    assert.deepEqual([clears, loads, task.interrupt, progress.length], [1, 1, undefined, 0]);
+    assert.ok(!video.onloadeddata && !video.onseeked && !video.onerror);
+  }
+});
+
+test('Cancelling a stalled GIF leaves another export and its player alone', async (t) => {
+  const old = globalThis.document, videos = [];
+  t.after(() => old === undefined ? delete globalThis.document : (globalThis.document = old));
+  globalThis.document = { createElement(tag) {
+    if (tag !== 'video') return { getContext: () => ({ drawImage() {}, getImageData: () => ({ data: [1, 2, 3, 255] }) }) };
+    const video = { videoWidth: 1, videoHeight: 1, drops: 0,
+      set src(_) { this.onloadeddata(); }, set currentTime(_) {},
+      removeAttribute() { this.drops++; }, load() {} };
+    videos.push(video);
+    return video;
+  } };
+  const handles = [{ cancelled: false }, { cancelled: false }];
+  const jobs = handles.map((task) => gif('generated.mp4', { start: 0, end: 0.06, middle: null, fit: 0 }, () => {}, task));
+  await new Promise(setImmediate);
+  cancelGif(handles[0]);
+  assert.equal(await jobs[0].catch((error) => error), CANCELLED);
+  assert.deepEqual(videos.map((v) => v.drops), [1, 0]);
+  assert.equal(typeof handles[1].interrupt, 'function');
+  videos[1].onseeked();
+  const result = await jobs[1];
+  assert.equal(Buffer.from(result.subarray(0, 6)).toString(), 'GIF89a');
+  assert.deepEqual(videos.map((v) => v.drops), [1, 1]);
+  assert.equal(handles[1].interrupt, undefined);
+});
 
 test('GIF holds the last sample until the cut ends at both export rates', async () => {
   assert.deepEqual((await exportGif(5, 5.18)).delays, [7, 6, 5]);
