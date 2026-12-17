@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { pickRange, verticalCard } from '../web/src/navigation.ts';
+import { libraryRows, pickRange, verticalCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
@@ -19,6 +19,23 @@ hooks.deregister();
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Library session rows keep displayed order for ranges and editor siblings', () => {
+  for (const keys of [[], [9], [9, 9], [9, 9, 4, 7, 7], [9, 4, 9, 7, 4], [4, 9, 7, 9]]) {
+    const listed = keys.map((session, i) => ({ session, path: `clip-${i}` }));
+    const distinct = [...new Set(keys)];
+    const expected = distinct.map((key) => listed.filter((clip) => clip.session === key));
+    for (const grouped of [false, true]) {
+      const result = libraryRows(listed, grouped);
+      const displayed = grouped ? expected : listed.length ? [listed] : [];
+      assert.deepEqual(result.sessions, displayed);
+      const flat = displayed.flat();
+      assert.deepEqual(result.clips, flat);
+      result.clips.forEach((clip, i) => assert.equal(clip, flat[i]));
+      if (result.clips.every((clip, i) => clip === listed[i])) assert.equal(result.clips, listed);
+    }
+  }
+});
 
 test('Shift selection changes only the moved end and preserves independent picks', () => {
   const clips = Array.from({ length: 1200 }, (_, i) => ({ path: String(i) }));

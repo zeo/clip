@@ -2,7 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { pickRange, verticalCard } from './navigation';
+  import { libraryRows, pickRange, verticalCard } from './navigation';
   import { watchStill } from './stills';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
@@ -31,19 +31,9 @@
     ['Marks', null]
   ];
 
-  // clips come newest first and each session's clips sit together in that order, unless sorted otherwise
-  const sessions = $derived.by(() => {
-    if (!grouped) return listed.length > 0 ? [listed] : [];
-    const groups = new Map<number, Clip[]>();
-    for (const clip of listed) {
-      const group = groups.get(clip.session);
-      if (group) group.push(clip);
-      else groups.set(clip.session, [clip]);
-    }
-    return [...groups.values()];
-  });
-  // the order they're drawn in, which every key, range and next clip follows
-  const clips = $derived(sessions.flat());
+  const rows = $derived(libraryRows(listed, grouped));
+  const sessions = $derived(rows.sessions);
+  const clips = $derived(rows.clips);
   const picked = $derived(selected.size ? clips.filter((clip) => selected.has(clip.path)) : []);
   const picking = $derived(picked.length > 0);
   const allStarred = $derived(picked.length > 0 && picked.every((clip) => clip.starred));

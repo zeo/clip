@@ -1,3 +1,30 @@
+// Keep keyboard ranges and editor siblings in display order. A normal newest-first
+// snapshot already has each session together, and ungrouped shelves use list order
+// directly. Only interleaved sessions need a second array of clip references.
+export function libraryRows<T extends { session: number }>(listed: T[], grouped: boolean) {
+  if (!grouped || listed.length < 2) return { sessions: listed.length ? [listed] : [], clips: listed };
+  const groups = new Map<number, T[]>();
+  let previous: T[] | undefined;
+  let ordered = true;
+  for (const clip of listed) {
+    let group = groups.get(clip.session);
+    if (group) {
+      if (group !== previous) ordered = false;
+      group.push(clip);
+    } else {
+      group = [clip];
+      groups.set(clip.session, group);
+    }
+    previous = group;
+  }
+  const sessions = [...groups.values()];
+  if (ordered) return { sessions, clips: listed };
+  const clips = new Array<T>(listed.length);
+  let at = 0;
+  for (const session of sessions) for (const clip of session) clips[at++] = clip;
+  return { sessions, clips };
+}
+
 // Follow the rows as drawn, including across sessions with shorter last rows.
 export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, dir: 1 | -1, far = 0, index = -1): HTMLElement {
   const here = from.getBoundingClientRect();
