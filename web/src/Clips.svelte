@@ -2,7 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { libraryRows, rangePicker, verticalCard } from './navigation';
+  import { libraryRows, rangePicker, verticalCard, verticalGridCard } from './navigation';
   import { watchStill } from './stills';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
@@ -192,7 +192,10 @@
   }
 
   function vertical(from: HTMLElement, index: number, dir: 1 | -1, far = 0): HTMLElement {
-    return verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far, index);
+    // Keep simple enumeration for small grids. Large grids only need nearby cards.
+    return clips.length < 128
+      ? verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far, index)
+      : verticalGridCard(from, dir, far);
   }
 
   function keys(e: KeyboardEvent) {

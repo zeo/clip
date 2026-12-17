@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { libraryRows, pickRange, rangePicker, verticalCard } from '../web/src/navigation.ts';
+import { libraryRows, pickRange, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
@@ -201,6 +201,46 @@ test('Ordered page and row movement matches a full scan across irregular session
       }
     }
   }
+});
+
+test('Vertical and page keys walk neighboring grid cards without listing every session', () => {
+  const shape = [5, 2, 1, 7, 0, 4, 3, 5, 1];
+  const rows = [], sections = [];
+  let top = 0.25, lookups = 0;
+  for (const width of shape) {
+    const grid = {};
+    const section = { querySelector(selector) {
+      lookups++;
+      assert.equal(selector, '.grid');
+      return grid;
+    } };
+    grid.parentElement = section;
+    const items = Array.from({ length: width }, (_, i) => Object.assign(card(top + ((i / 3) | 0) * 55, i % 3 * 120), { parentElement: grid }));
+    grid.firstElementChild = items[0] ?? null;
+    grid.lastElementChild = items.at(-1) ?? null;
+    for (const [i, item] of items.entries()) {
+      item.previousElementSibling = items[i - 1] ?? null;
+      item.nextElementSibling = items[i + 1] ?? null;
+    }
+    const last = sections.at(-1);
+    if (last) {
+      last.nextElementSibling = section;
+      section.previousElementSibling = last;
+    }
+    sections.push(section);
+    rows.push(...items);
+    top += width > 3 ? 180 : 123;
+  }
+  for (const [i, from] of rows.entries()) {
+    for (const dir of [-1, 1]) {
+      for (const far of [0, 125, 250, 9999]) {
+        assert.equal(verticalGridCard(from, dir, far), verticalCard(from, rows, dir, far, i));
+      }
+    }
+  }
+  lookups = 0;
+  assert.equal(verticalGridCard(rows[0], 1), rows[3]);
+  assert.ok(lookups <= 1);
 });
 
 test('Card canvases reuse equal backing sizes, supersede stale draws and close displaced snapshots', async (t) => {

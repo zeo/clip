@@ -27,16 +27,39 @@ export function libraryRows<T extends { session: number }>(listed: T[], grouped:
 
 // Follow the rows as drawn, including across sessions with shorter last rows.
 export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, dir: 1 | -1, far = 0, index = -1): HTMLElement {
+  const ordered = index >= 0 && cards[index] === from;
+  const step = ordered ? dir : 1;
+  let i = ordered ? index + step : 0;
+  return closestRow(from, () => {
+    const card = i >= 0 && i < cards.length ? cards[i] : undefined;
+    i += step;
+    return card;
+  }, dir, far, ordered);
+}
+
+// Each row's cards are siblings; a session boundary only needs a lookup within
+// the adjacent session. Don't materialize every card in the library per key.
+export function verticalGridCard(from: HTMLElement, dir: 1 | -1, far = 0): HTMLElement {
+  const sibling = dir === 1 ? 'nextElementSibling' : 'previousElementSibling';
+  const edge = dir === 1 ? 'firstElementChild' : 'lastElementChild';
+  let card: HTMLElement = from;
+  return closestRow(from, () => {
+    const neighbor = card[sibling];
+    if (neighbor) return (card = neighbor as HTMLElement);
+    for (let session = card.parentElement?.parentElement?.[sibling]; session; session = session[sibling]) {
+      const item = session.querySelector('.grid')?.[edge];
+      if (item) return (card = item as HTMLElement);
+    }
+    return undefined;
+  }, dir, far, true);
+}
+
+function closestRow(from: HTMLElement, next: () => HTMLElement | undefined, dir: 1 | -1, far: number, ordered: boolean) {
   const here = from.getBoundingClientRect();
   let target: HTMLElement | undefined;
   let row = 0;
   let gap = 0;
-  // Grid and list options follow row order in the DOM. Start beside the
-  // focused option, unless a refresh has changed the supplied index.
-  const ordered = index >= 0 && cards[index] === from;
-  const step = ordered ? dir : 1;
-  for (let i = ordered ? index + step : 0; i >= 0 && i < cards.length; i += step) {
-    const card = cards[i];
+  for (let card = next(); card; card = next()) {
     if (card === from) continue;
     const rect = card.getBoundingClientRect();
     const distance = dir * (Math.round(rect.top) - here.top);
@@ -47,7 +70,7 @@ export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, d
     const betterRow = row < far ? distance > row : distance >= far && distance < row;
     const x = Math.abs(rect.left - here.left);
     // When walking up, an equal horizontal gap found later comes first in DOM order.
-    if (!target || betterRow || (distance === row && (x < gap || (step < 0 && x === gap)))) {
+    if (!target || betterRow || (distance === row && (x < gap || (ordered && dir < 0 && x === gap)))) {
       target = card;
       row = distance;
       gap = x;
