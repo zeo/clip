@@ -9,7 +9,7 @@
   import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
   import Smaller from './Smaller.svelte';
-  import { chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
+  import { chord, does, games, GB, length, librarySearch, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
@@ -88,8 +88,8 @@
   const sided = $derived(!current && view.side[side]);
   const covers = $derived(area === 'library' && !game && shelf === 'games');
   // what's in the clips folder, which the storage limit and the meter are about
-  const ours = $derived(clips.filter((clip) => !clip.source));
-  const used = $derived(ours.reduce((sum, clip) => sum + clip.bytes, 0));
+  const storage = $derived(recordingStorage(clips));
+  const used = $derived(storage.bytes);
   const counts = $derived(shelfCounts(clips));
   const failed = $derived(!status.recording && !status.paused && !['starting', 'waiting for a game'].includes(status.message));
   const hero = $derived(status.recording ? art(status.app)?.hero : null);
@@ -435,7 +435,7 @@
 
   {#if area === 'settings'}
     {#await preferences() then Preferences}
-      <Preferences {first} {used} {status} count={ours.filter((clip) => clip.kind === 'clip').length} bind:page onapplied={applied} />
+      <Preferences {first} {used} {status} count={storage.recordings} bind:page onapplied={applied} />
     {/await}
   {:else}
     {#if sided}<aside class="side">

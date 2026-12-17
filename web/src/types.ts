@@ -164,6 +164,18 @@ export type Track = { name: string; path: string; peaks: number[] };
 // a longer buffer goes to a hidden folder in the clips folder instead of memory
 export const IN_MEMORY = 600;
 
+// The limit and meter apply to Clip's own folder, including screenshots; imported folders don't count.
+export function recordingStorage(clips: readonly Clip[]) {
+  let bytes = 0;
+  let recordings = 0;
+  for (const clip of clips) {
+    if (clip.source) continue;
+    bytes += clip.bytes;
+    if (clip.kind === 'clip') recordings++;
+  }
+  return { bytes, recordings };
+}
+
 // the app and everything else at 192 kbps each, plus every app split out and the mic when it's on
 export function bufferCost(s: Settings): string {
   const tracks = 2 + s.apps.length + (s.mic ? 1 : 0);

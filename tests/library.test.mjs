@@ -13,7 +13,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, librarySearch, recentSummary, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -45,6 +45,17 @@ test('Library session rows keep displayed order for ranges and editor siblings',
       if (result.clips.every((clip, i) => clip === listed[i])) assert.equal(result.clips, listed);
     }
   }
+});
+
+test("Recording storage counts only owned clips, but includes owned images in the meter", () => {
+  const local = { source: null, kind: 'clip', bytes: 800 };
+  const blank = { source: '', kind: 'clip', bytes: 0 };
+  const image = { source: null, kind: 'image', bytes: 15 };
+  const external = { source: 'D:/Imports', kind: 'clip', bytes: 9999 };
+  assert.deepEqual(recordingStorage([]), { bytes: 0, recordings: 0 });
+  assert.deepEqual(recordingStorage([external]), { bytes: 0, recordings: 0 });
+  assert.deepEqual(recordingStorage([external, local, image, blank]), { bytes: 815, recordings: 2 });
+  assert.deepEqual(recordingStorage([image, image]), { bytes: 30, recordings: 0 });
 });
 
 test('Shift selection changes only the moved end and preserves independent picks', () => {
