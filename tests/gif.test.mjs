@@ -108,6 +108,23 @@ test('GIF skips still rows between overlays without losing a later change in the
   assert.equal(createHash('sha256').update(data).digest('hex'), '97bb215ef201c1d5013189aade100b8e13ff685e6dacce6f4a3348356e1bcf94');
 });
 
+test('GIF preserves packed output for dense colors in a narrow green band', async () => {
+  const width = 128, height = 48;
+  const pixels = (frame) => {
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let p = 0; p < width * height; p++) {
+      const t = (p * 15107 + frame * 1777) & 32767;
+      rgba[4 * p] = ((t >> 10) << 3) + 4;
+      rgba[4 * p + 1] = 100 + ((t >> 5) & 7) * 7;
+      rgba[4 * p + 2] = ((t & 31) << 3) + 4;
+      rgba[4 * p + 3] = 255;
+    }
+    return rgba;
+  };
+  const { data } = await encodeGif(0, 4 / 15, { width, height, pixels });
+  assert.equal(createHash('sha256').update(data).digest('hex'), '6fb3403c041e276fe0eb6ef21ba0d5f538d26e076745582e69f9093c2901f6f9');
+});
+
 test('GIF keeps tied palette splits stable across all 32,768 colors', async () => {
   const width = 256;
   const height = 128;

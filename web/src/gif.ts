@@ -169,21 +169,8 @@ async function encode(
   }
 
   const palette = median(counts, CLEAR);
-  // Only 0..254 are palette indices; CLEAR also means "not mapped yet".
   const nearest = new Uint8Array(counts.length).fill(CLEAR);
-  const index = (key: number) => {
-    if (nearest[key] !== CLEAR) return nearest[key];
-    const r = ((key >> 10) << 3) + 4;
-    const g = (((key >> 5) & 31) << 3) + 4;
-    const b = ((key & 31) << 3) + 4;
-    let best = 0;
-    let gap = Infinity;
-    for (let i = 0; i < palette.length; i += 3) {
-      const d = 2 * (palette[i] - r) ** 2 + 4 * (palette[i + 1] - g) ** 2 + 3 * (palette[i + 2] - b) ** 2;
-      if (d < gap) [gap, best] = [d, i / 3];
-    }
-    return (nearest[key] = best);
-  };
+  const lookup = paletteLookup(palette);
 
   const out = new Bytes();
   const codes = new Uint32Array(1 << TABLE_BITS);
@@ -222,7 +209,9 @@ async function encode(
       const first = frame.spans ? frame.spans[3 * j + 1] : 0;
       const end = frame.spans ? frame.spans[3 * j + 2] : width;
       for (let x = first, p = y * width + first; x < end; x++, p++) {
-        const k = index(frame.keys[read++]);
+        const key = frame.keys[read++];
+        let k = nearest[key];
+        if (k === CLEAR) k = nearest[key] = lookup(key);
         if (shown[p] === k) {
           pixels[p] = CLEAR;
           continue;
@@ -276,6 +265,50 @@ function seek(video: HTMLVideoElement, t: number) {
     video.onerror = () => fail("couldn't read the clip");
     video.currentTime = t;
   });
+}
+
+// Look up a color only on the first frame that needs it. Palette ties keep the
+// earliest index, which matters to both displayed pixels and encoded deltas.
+function paletteLookup(palette: number[]) {
+  // Don't build an index for flat or tiny exports. Dense exports pay at most
+  // 32 × 255 bytes of neighborhood entries, made only for green rows they use.
+  const neighborhoods: Uint8Array[] = [];
+  let misses = 0;
+  return (key: number) => {
+    const r = ((key >> 10) << 3) + 4;
+    const g = (((key >> 5) & 31) << 3) + 4;
+    const b = ((key & 31) << 3) + 4;
+    let best = 0;
+    let gap = Infinity;
+    // For dense palettes, visit entries in increasing green distance. The green
+    // term alone bounds the full distance, so later entries can no longer win.
+    if (++misses > 512) {
+      const row = (key >> 5) & 31;
+      let order = neighborhoods[row];
+      if (!order) {
+        order = Uint8Array.from({ length: palette.length / 3 }, (_, k) => k);
+        order.sort((a, b) => Math.abs(palette[a * 3 + 1] - g) - Math.abs(palette[b * 3 + 1] - g));
+        neighborhoods[row] = order;
+      }
+      for (let j = 0; j < order.length; j++) {
+        const k = order[j];
+        const i = k * 3;
+        const green = 4 * (palette[i + 1] - g) ** 2;
+        if (green > gap) break;
+        const d = green + 2 * (palette[i] - r) ** 2 + 3 * (palette[i + 2] - b) ** 2;
+        if (d < gap || (d === gap && k < best)) {
+          gap = d;
+          best = k;
+        }
+      }
+      return best;
+    }
+    for (let i = 0; i < palette.length; i += 3) {
+      const d = 2 * (palette[i] - r) ** 2 + 4 * (palette[i + 1] - g) ** 2 + 3 * (palette[i + 2] - b) ** 2;
+      if (d < gap) [gap, best] = [d, i / 3];
+    }
+    return best;
+  };
 }
 
 // median cut over 5 bit a channel colors, weighted by how often each shows up
