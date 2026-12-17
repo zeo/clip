@@ -93,6 +93,10 @@ export function does(action: Action, buffer: number): string {
   return action === 'mark' ? `Marks now and saves ${markWait(buffer)} later` : ACTIONS[action].does;
 }
 
+export function short(hotkey: Hotkey): string {
+  return hotkey.action === 'save' && hotkey.seconds ? `Save ${length(hotkey.seconds)}` : ACTIONS[hotkey.action].key;
+}
+
 export const resolution = (height: number) => (height >= 4320 ? 'Native size' : `${height}p`);
 
 export function quality(s: Pick<Settings, 'height' | 'fps' | 'mbps'>): string {

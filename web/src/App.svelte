@@ -9,7 +9,7 @@
   import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
   import Smaller from './Smaller.svelte';
-  import { ACTIONS, chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, size, withEdits, type Clip, type Disk, type Hotkey, type Mic, type Query, type Settings, type Status } from './types';
+  import { chord, does, games, GB, length, librarySearch, quality, reconcile, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
@@ -37,6 +37,7 @@
   const shot = later(() => import('./Shot.svelte'));
   const preferences = later(() => import('./Preferences.svelte'));
   const tour = later(() => import('./Tour.svelte'));
+  const sheet = later(() => import('./Keys.svelte'));
 
   const win = appWindow;
   let area = $state<Area>('home');
@@ -57,11 +58,12 @@
   let disk = $state<Disk | null>(null);
   let mics = $state<Mic[]>([]);
   let first = $state(false);
+  // the keys sheet, mounted only while it's open
+  let keys = $state(false);
   let maximized = $state(false);
   let quick = $state(false);
   let chip = $state<HTMLButtonElement>();
   let panel = $state<HTMLElement>();
-  let sheet = $state<HTMLDialogElement>();
   let query = $state({ search: '' });
   const current = $derived(clips.find((clip) => clip.path === opened));
   // the list the clip was opened from, for stepping to the clip before or after it
@@ -98,7 +100,6 @@
   const switchable = $derived(settings ? [...new Set([status.exe, ...settings.ignore])].filter(Boolean) : []);
   const cap = $derived(settings?.cap ? settings.cap * GB : null);
   const room = $derived(cap ?? (disk ? used + disk.free : null));
-  const short = (h: Hotkey) => (h.action === 'save' && h.seconds ? `Save ${length(h.seconds)}` : ACTIONS[h.action].key);
   // A hidden window needs neither a live counter nor resource samples.
   // Read both immediately when it returns, without changing recording state.
   let hidden = $state(document.hidden);
@@ -133,72 +134,6 @@
     const s = Math.max(0, Math.floor((now - status.taping) / 1000));
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
   });
-  const sheetRows = $derived<[string, [string[], string][]][]>([
-    [
-      'Anywhere in clip',
-      [
-        [['1', '2', '3'], 'Home, Library, Settings'],
-        [['Ctrl+F'], 'Search'],
-        [['Ctrl+=', 'Ctrl+-'], 'Make everything bigger or smaller'],
-        [['Ctrl+0'], 'Back to 100%'],
-        [['Esc'], 'Back'],
-        [['?'], 'This list']
-      ]
-    ],
-    [
-      'Clips',
-      [
-        [['Arrows', 'Home', 'End'], 'Move between clips'],
-        [['Page Up', 'Page Down'], 'Move a screen of clips'],
-        [['Enter'], 'Open the clip'],
-        [['Space', 'Ctrl+Click'], 'Select a clip'],
-        [['Shift+Space', 'Shift+Click'], 'Select every clip up to it'],
-        [['Ctrl+A'], 'Select all'],
-        [['S'], 'Star or unstar'],
-        [['Ctrl+C'], 'Copy the files to paste anywhere'],
-        [['Del'], 'Delete, with a few seconds to undo'],
-        [['Ctrl+Z'], 'Undo the delete'],
-        [['Esc'], 'Clear the selection'],
-        [['Ctrl+B'], 'Show or hide the sidebar'],
-        [['Ctrl+Wheel'], 'Bigger or smaller cards']
-      ]
-    ],
-    [
-      'Playing a clip',
-      [
-        [['Space', 'K'], 'Play or pause'],
-        [['J', 'L'], 'Back or ahead 5 seconds'],
-        [['Left', 'Right', ',', '.'], 'Step a frame'],
-        [['<', '>'], 'Slower or faster'],
-        [['Up', 'Down'], 'Volume'],
-        [['I', 'O'], 'Set where the cut starts and ends'],
-        [['S'], 'Split the cut at the playhead'],
-        [['Del'], 'Cut out the part the handles are on'],
-        [['M'], 'Mark the moment'],
-        [['Del'], 'Remove the mark in focus'],
-        [['F'], 'Fill the screen'],
-        [['Shift+P', 'Shift+N'], 'Previous or next clip'],
-        [['Ctrl+C'], 'Copy the file to paste anywhere']
-      ]
-    ],
-    [
-      'Viewing a screenshot',
-      [
-        [['Left', 'Right'], 'Previous or next'],
-        [['S'], 'Star or unstar'],
-        [['Del'], 'Delete, with a few seconds to undo'],
-        [['Ctrl+C'], 'Copy the file to paste anywhere'],
-        [['Esc'], 'Back']
-      ]
-    ],
-    [
-      'In games',
-      status.hotkeys
-        .filter((h) => h.key)
-        .map((h): [string[], string] => [[chord(h)], h.action === 'save' ? `${short(h)} clip` : does(h.action, settings?.buffer ?? 30)])
-    ]
-  ]);
-
   $effect(() => {
     appWindow.setZoom(view.zoom / 100);
   });
@@ -346,7 +281,7 @@
       if (e.key.toLowerCase() === 'z' && !(e.target instanceof HTMLInputElement)) return toasts.filter((t) => t.undo).pop()?.undo?.();
     }
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (e.key === '?') return sheet?.showModal();
+    if (e.key === '?') return (keys = true);
     const picked = areas[Number(e.key) - 1];
     if (picked) go(picked.id);
     // the clip page handles its own esc
@@ -654,37 +589,7 @@
   {/each}
 </div>
 
-<!-- keys stop at the sheet, so the page behind never takes them, and a click on the backdrop closes it -->
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events -->
-<dialog
-  class="sheet"
-  bind:this={sheet}
-  aria-labelledby="sheet-title"
-  onkeydown={(e) => e.stopPropagation()}
-  onclick={(e) => e.target === sheet && sheet.close()}
->
-  <div class="sheet-body">
-    <header class="sheet-head">
-      <h2 id="sheet-title">Keys</h2>
-      <button class="gel" onclick={() => sheet?.close()}>Close <kbd>Esc</kbd></button>
-    </header>
-    {#each sheetRows as [name, rows] (name)}
-      {#if rows.length}
-        <section>
-          <h3 class="side-head">{name}</h3>
-          <dl class="sheet-rows">
-            {#each rows as [keys, what], n (n)}
-              <div>
-                <dt>{#each keys as key, i (key)}{#if i > 0}<span class="mute"> or </span>{/if}<kbd class="key">{key}</kbd>{/each}</dt>
-                <dd>{what}</dd>
-              </div>
-            {/each}
-          </dl>
-        </section>
-      {/if}
-    {/each}
-  </div>
-</dialog>
+{#if keys}{#await sheet() then Keys}<Keys hotkeys={status.hotkeys} buffer={settings?.buffer ?? 30} onclose={() => (keys = false)} />{/await}{/if}
 
 <svelte:document onvisibilitychange={() => (hidden = document.hidden)} />
 
