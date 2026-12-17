@@ -445,6 +445,28 @@ test('Equivalent search edits reuse the displayed rows only while the same cutof
   assert.deepEqual(week(' rac '), [a, edge]);
 });
 
+test('Library search keeps displayed times, raw names, cross-field phrases and Unicode case folding', () => {
+  const ordinary = { ...clip('ΟΣ'), app: 'İstanbul' };
+  const ranked = { ...clip('2026-07-14 08-03-19 Goal', Date.UTC(2026, 6, 14, 8, 3, 19)), app: 'Racing Night' };
+  const clipWithTabs = { ...clip('before\tafter'), app: 'Other' };
+  const dotted = { ...clip('Cool Stuff'), app: 'I\u0307' };
+  const clips = [ordinary, ranked, clipWithTabs, dotted];
+  const clock = title(ranked).slice(0, -' Goal'.length);
+  for (const [words, expected] of [
+    ['ος', [ordinary]], ['i\u0307', [ordinary, dotted]], ['σ', []],
+    [clock, [ranked]], ['08-03-19', [ranked]], ['GOAL', [ranked]],
+    ['goal 2026', [ranked]], ['goal racing', [ranked]], ['racing night', [ranked]],
+    ['before\tafter', [clipWithTabs]], ['before after', []]
+  ]) {
+    assert.deepEqual(choose(clips, { show: 'all', sort: 'newest', search: words }), expected, JSON.stringify(words));
+  }
+  const search = librarySearch(clips, 'all', 'newest');
+  assert.deepEqual(search('g'), [ranked]);
+  assert.deepEqual(search('goal r'), [ranked]);
+  assert.deepEqual(search('GOAL RACING'), [ranked]);
+  assert.deepEqual(search('no match'), []);
+});
+
 test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
   const now = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });

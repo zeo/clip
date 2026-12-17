@@ -235,8 +235,10 @@ export function day(ms: number): string {
 
 // clips keep the time they were saved as their name until renamed
 // a name that's only the time it was saved reads as that time, and an auto clip keeps its play after it
+const stampedName = /^\d{4}-\d\d-\d\d \d\d-\d\d-\d\d( .+)?$/;
+
 export function title(clip: Clip): string {
-  const stamped = /^\d{4}-\d\d-\d\d \d\d-\d\d-\d\d( .+)?$/.exec(clip.name);
+  const stamped = stampedName.exec(clip.name);
   return stamped ? at(clip.modified) + (stamped[1] ?? '') : clip.name;
 }
 
@@ -355,8 +357,16 @@ export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], numbe
   return counts;
 }
 
-function matches(clip: Clip, words: string): boolean {
-  return !words || `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words);
+function matcher(words: string): (clip: Clip) => boolean {
+  // A phrase with a space can cross field boundaries; preserve the full search
+  // in that case, including its locale-sensitive displayed recording time.
+  if (words.includes(' ')) return (clip) => `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words);
+  return (clip) => {
+    const name = clip.name;
+    if (name.toLowerCase().includes(words) || clip.app.toLowerCase().includes(words)) return true;
+    const stamped = stampedName.exec(name);
+    return stamped !== null && (at(clip.modified) + (stamped[1] ?? '')).toLowerCase().includes(words);
+  };
 }
 
 // The window creates a fresh search on every new snapshot, shelf or sort.
@@ -373,9 +383,12 @@ export function librarySearch(clips: readonly Clip[], show: Query['show'], sort:
     // Case edits and a trailing space don't change the visible list. Keep its identity
     // unless the date boundary moved, even if the normalized query is the same.
     if (previous && words === phrase && since === cutoff) return previous;
-    previous = previous && since >= cutoff && words.includes(phrase)
-      ? previous.filter((clip) => clip.modified >= since && matches(clip, words))
-      : choose(clips, { show, sort, search }, since);
+    if (previous && since >= cutoff && words.includes(phrase)) {
+      const match = words ? matcher(words) : undefined;
+      previous = previous.filter((clip) => clip.modified >= since && (!match || match(clip)));
+    } else {
+      previous = choose(clips, { show, sort, search }, since);
+    }
     phrase = words;
     cutoff = since;
     return previous;
@@ -384,12 +397,13 @@ export function librarySearch(clips: readonly Clip[], show: Query['show'], sort:
 
 export function choose(clips: readonly Clip[], query: Query, since = shelfStarts()[query.show]): Clip[] {
   const words = query.search.trim().toLowerCase();
+  const match = words ? matcher(words) : undefined;
   const kept = clips.filter(
     (clip) =>
       clip.modified >= since &&
       (clip.kind === 'image') === (query.show === 'images') &&
       (query.show !== 'starred' || clip.starred) &&
-      matches(clip, words)
+      (!match || match(clip))
   );
   if (query.sort === 'name' && kept.length > 1) {
     // Match the displayed name, including numeric runs in labels like "Round 10".
