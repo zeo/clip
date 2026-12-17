@@ -3,33 +3,9 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { gif } from '../web/src/gif.ts';
 
-async function encodeGif(start, end, { fit = 0, still = false, width = 1, height = 1, pixels, onprogress } = {}) {
-  let frame = 0;
-  const video = {
-    videoWidth: width,
-    videoHeight: height,
-    set src(_) { queueMicrotask(() => this.onloadeddata()); },
-    set currentTime(_) { queueMicrotask(() => this.onseeked()); },
-    removeAttribute() {},
-    load() {}
-  };
-  const pen = {
-    drawImage() {},
-    getImageData: () => ({ data: pixels ? pixels(frame++) : [still ? 0 : (frame++ % 2) * 255, 0, 0, 255] })
-  };
-  globalThis.document = { createElement: (tag) => tag === 'video' ? video : { getContext: () => pen } };
-  let progress;
-  try {
-    const report = (pct) => {
-      progress = pct;
-      onprogress?.(pct);
-    };
-    const bytes = await gif('clip.mp4', { start, end, middle: null, fit }, report, () => false);
-    return { data: Buffer.from(bytes), progress };
-  } finally {
-    delete globalThis.document;
-  }
-}
+import { encodeGif as encodeWith } from './fixtures/gif.mjs';
+
+const encodeGif = (start, end, options) => encodeWith(gif, start, end, options);
 
 // A one-pixel clip that alternates black and red, or stays still.
 async function exportGif(start, end, options) {

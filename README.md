@@ -142,6 +142,8 @@ Needs Rust 1.93 or newer and Node 24. The exe lands in `target\release\clip.exe`
 
 `clip sync` measures A/V sync on the real capture path. A nearly transparent window under every other window flashes six times, and a click plays at -72 dBFS with each flash. It records at the display's refresh rate unless `--fps` says otherwise. The test then finds both in the saved clip and prints how far apart they landed. It never takes focus and is safe to run mid match.
 
+For reproducible GIF encoder timings, run `node tests/bench-gif.mjs` from the repository root with Node 24. To compare with a trusted older checkout, pass the path to its `web/src/gif.ts`. It alternates revisions, checks identical output bytes, and prints median times for noise, cursor movement, a pan and a still. The frames are generated in memory; this doesn't time video decoding, capture or saving to disk.
+
 ## limits
 
 - Store (UWP) apps sit inside an Application Frame Host window. clip names the clip folder after that host and puts the app's sound in `others`, not `game`. Untested.
