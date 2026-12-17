@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { libraryRows, pickRange, verticalCard } from '../web/src/navigation.ts';
+import { libraryRows, pickRange, rangePicker, verticalCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
@@ -98,6 +98,54 @@ function card(top, left) {
     }
   };
 }
+
+test('Repeating a long Shift selection only visits a moved edge', () => {
+  let reads = 0;
+  const rows = Array.from({ length: 10_000 }, (_, i) => ({ get path() { reads++; return String(i); } }));
+  const selected = new Set(['500', '9000']);
+  const range = rangePicker(selected);
+  range.pick(rows, 20, 8000);
+  reads = 0;
+  range.pick(rows, 20, 8001);
+  assert.equal(reads, 1);
+  assert.ok(selected.has('8001'));
+  range.pick(rows, 20, 8000);
+  assert.equal(reads, 2);
+  assert.ok(!selected.has('8001'));
+  range.pick(rows, 20, 21);
+  assert.deepEqual(selected, new Set(['20', '21', '500', '9000']));
+});
+
+test('Fast Shift ranges rebuild after clearing, select-all, deletion or a reordered shelf', () => {
+  const rows = Array.from({ length: 30 }, (_, i) => ({ path: String(i) }));
+  const selected = new Set(['5', '20']), baseline = new Set(selected);
+  let picked = new Set();
+  const range = rangePicker(selected);
+  const step = (from, to, list = rows) => {
+    range.pick(list, from, to);
+    picked = pickRange(list, from, to, baseline, picked);
+    assert.deepEqual(selected, baseline);
+  };
+  step(10, 4);
+  step(10, 13);
+  step(10, 12);
+  for (const row of rows) { selected.add(row.path); baseline.add(row.path); }
+  range.invalidate();
+  step(10, 3);
+  selected.clear();
+  baseline.clear();
+  range.invalidate();
+  step(10, 6);
+  selected.delete('7');
+  baseline.delete('7');
+  range.invalidate();
+  step(10, 5);
+  step(26, 13, [...rows].reverse());
+  step(15, 21);
+  range.reset();
+  picked.clear();
+  step(3, 5);
+});
 
 test('Vertical navigation chooses the closest card on the next row, not the starting card', () => {
   const from = card(45.25, 300);

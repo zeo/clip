@@ -2,7 +2,7 @@
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { libraryRows, pickRange, verticalCard } from './navigation';
+  import { libraryRows, rangePicker, verticalCard } from './navigation';
   import { watchStill } from './stills';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
@@ -21,7 +21,7 @@
   const selected = new SvelteSet<string>();
   // where a shift click's range starts, and what the last range from there added
   let anchor: string | null = null;
-  let ranged = new Set<string>();
+  const ranged = rangePicker(selected);
   const columns: [string, Query['sort'] | null][] = [
     ['Name', 'name'],
     ['Game', 'game'],
@@ -79,13 +79,23 @@
     if (to < 0) return;
     if (range && from >= 0) {
       // a range redrawn from the same start gives back what the last one took, as explorer does
-      ranged = pickRange(clips, from, to, selected, ranged);
+      ranged.pick(clips, from, to);
       return;
     }
     if (selected.has(clip.path)) selected.delete(clip.path);
     else selected.add(clip.path);
     anchor = clip.path;
-    ranged.clear();
+    ranged.reset();
+  }
+
+  function clearPicks() {
+    selected.clear();
+    ranged.invalidate();
+  }
+
+  function pickAll() {
+    for (const clip of clips) selected.add(clip.path);
+    ranged.invalidate();
   }
 
   function copy(files: Clip[]) {
@@ -102,7 +112,7 @@
     const heard = await listen<number>('export-progress', (e) => (joining = e.payload));
     try {
       const out = await invoke<string>('join', { paths });
-      selected.clear();
+      clearPicks();
       say(`Joined ${paths.length} clips into ${out.split(/[\\/]/).pop()}`);
     } catch (e) {
       say(String(e), true);
@@ -122,6 +132,7 @@
       gone.length === 1 ? title(gone[0]) : `${gone.length} clips`
     );
     for (const clip of gone) selected.delete(clip.path);
+    ranged.invalidate();
     if (next && box?.contains(document.activeElement)) move(next.path);
   }
 
@@ -213,7 +224,7 @@
       move(path);
       if (!e.shiftKey) {
         anchor = path;
-        ranged.clear();
+        ranged.reset();
         return;
       }
       anchor ??= clip.path;
@@ -222,7 +233,7 @@
     }
     if (mod && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      for (const c of clips) selected.add(c.path);
+      pickAll();
     } else if (mod && e.key.toLowerCase() === 'c' && !e.altKey) {
       e.preventDefault();
       copy(picked.length > 0 ? picked : [clip]);
@@ -405,7 +416,7 @@
   <div class="selection" role="toolbar" aria-label="Selected clips">
     <span class="mono">{picked.length} selected, {size(picked.reduce((total, clip) => total + clip.bytes, 0))}</span>
     <span class="grow"></span>
-    {#if picked.length < clips.length}<button class="gel" onclick={() => clips.forEach((clip) => selected.add(clip.path))}>Select all <kbd>Ctrl+A</kbd></button>{/if}
+    {#if picked.length < clips.length}<button class="gel" onclick={pickAll}>Select all <kbd>Ctrl+A</kbd></button>{/if}
     <button class="gel" onclick={() => star(picked.map((clip) => clip.path), !allStarred)}>
       {allStarred ? 'Unstar' : 'Star'}
     </button>
@@ -417,7 +428,7 @@
       <button class="gel" title="One clip of these, oldest first" onclick={join}>Join</button>
     {/if}
     <button class="gel danger" onclick={() => remove(picked)}>Delete <kbd>Del</kbd></button>
-    <button class="gel" onclick={() => selected.clear()}>Clear <kbd>Esc</kbd></button>
+    <button class="gel" onclick={clearPicks}>Clear <kbd>Esc</kbd></button>
   </div>
 {/if}
 
@@ -426,6 +437,6 @@
     if (e.key !== 'Escape' || selected.size === 0 || (e.target instanceof Element && e.target.closest('dialog'))) return;
     // the page behind would take esc as back too
     e.preventDefault();
-    selected.clear();
+    clearPicks();
   }}
 />

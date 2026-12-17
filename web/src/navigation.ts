@@ -75,3 +75,51 @@ export function pickRange(
   for (const path of previous) if (!next.has(path)) selected.delete(path);
   return next;
 }
+
+// Only the moved edges can change while the displayed rows and other picks
+// stay put. Keep the original rebuild for a new snapshot or external edits.
+export function rangePicker(selected: Set<string>) {
+  type Rows = readonly { path: string }[];
+  const seen = new WeakMap<Rows, number>(); // don't retain an old library snapshot
+  let version = 0;
+  let owned = new Set<string>();
+  let first = 0;
+  let last = -1;
+  function add(clips: Rows, start: number, end: number) {
+    for (let i = start; i <= end; i++) {
+      const path = clips[i].path;
+      if (!selected.has(path)) {
+        selected.add(path);
+        owned.add(path);
+      }
+    }
+  }
+  function drop(clips: Rows, start: number, end: number) {
+    for (let i = start; i <= end; i++) {
+      const path = clips[i].path;
+      if (owned.delete(path)) selected.delete(path);
+    }
+  }
+  return {
+    invalidate() { version++; },
+    reset() {
+      version++;
+      owned.clear();
+    },
+    pick(clips: Rows, from: number, to: number) {
+      const start = Math.min(from, to), end = Math.max(from, to);
+      const sameRows = seen.get(clips) === version;
+      if (!sameRows || start > last || end < first) {
+        owned = pickRange(clips, from, to, selected, owned);
+      } else {
+        add(clips, start, first - 1);
+        add(clips, last + 1, end);
+        drop(clips, first, start - 1);
+        drop(clips, end + 1, last);
+      }
+      first = start;
+      last = end;
+      if (!sameRows) seen.set(clips, ++version);
+    }
+  };
+}
