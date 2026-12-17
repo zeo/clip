@@ -2,6 +2,24 @@
 
 dates are release-tag dates.
 
+## [0.1.8] - 2026-12-17
+
+### changes
+- the library loads only the pages, shelves and cards in view: Settings, the clip page, screenshots, the tour and the keys sheet load when first opened, and far cards lay out as a name and an empty still
+- thumbnails and hover video are released when they scroll away or their preview ends, and the window trims its memory again once it has been closed
+- library search narrows within the current results as you type and keeps rows when an edit changes nothing
+- trims, joins and separate-track exports stream their audio in pages instead of holding whole tracks, and silent stretches take no memory
+- MP4 indexes are read and rebuilt without keeping the whole movie index
+- GIF exports build palettes and changed regions with less work and stop retrying once extra bytes can't change the size
+- Steam's 600x900 cover is fetched before the 2x one
+
+### fixes
+- Cancel now stops a GIF export waiting on a media event, and trims and joins honor cancellation after the final video frame
+- vertical and Page key navigation work again in clip lists, and the focused clip comes back after its session reloads
+- thumbnails refresh when their file changes
+- the first-run tour no longer saves settings twice
+- dismissed microphone tests stop, and hidden status timers pause
+
 ## [0.1.7] - 2026-12-13
 
 ### changes
