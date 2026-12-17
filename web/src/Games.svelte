@@ -39,7 +39,7 @@
         <!-- the banner is never wider than the screen -->
         <Smaller path={found.hero} width={Math.ceil(Math.max(screen.width, innerWidth) * devicePixelRatio)} />
       {:else}
-        {#key newest.path}<Thumb clip={newest} badge={false} />{/key}
+        {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
       {/if}
       {#if found?.logo}<img class="banner-logo" src={fileSrc(found.logo)} alt={game.app} draggable="false" />{/if}
       <div class="banner-foot">

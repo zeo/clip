@@ -23,7 +23,7 @@
     {#if cover}
       <img src={fileSrc(cover)} alt="" draggable="false" />
     {:else if near}
-      {#key newest.path}<Thumb clip={newest} badge={false} />{/key}
+      {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
       <span class="cover-plain"><Icon app={game.app} icon={game.icon} size={40} /></span>
     {/if}
   </span>

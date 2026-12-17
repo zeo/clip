@@ -324,7 +324,7 @@ input[type="range"]:focus-visible { outline-offset: 2px; }
 .clip-name { padding-left: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #f2f2f2; }
 .clip-meta { padding-right: 3px; align-self: center; color: var(--fg-3); }
 .thumb { position: relative; aspect-ratio: 16 / 9; border-radius: 2px; background: #000; overflow: hidden; }
-.thumb img, .thumb video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.thumb img, .thumb canvas, .thumb video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .thumb-none { position: absolute; inset: 0; display: grid; place-items: center; font-size: var(--t-small); color: var(--fg-3); }
 .duration { position: absolute; right: 5px; bottom: 5px; padding: 0 5px; border-radius: var(--r-tight); background: rgba(0, 0, 0, 0.72); color: #f2f2f2; }
 .star, .pick { position: absolute; top: 10px; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: rgba(0, 0, 0, 0.6); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12); opacity: 0; transition: opacity 140ms ease; }
