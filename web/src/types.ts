@@ -385,7 +385,15 @@ export function librarySearch(clips: readonly Clip[], show: Query['show'], sort:
     if (previous && words === phrase && since === cutoff) return previous;
     if (previous && since >= cutoff && words.includes(phrase)) {
       const match = words ? matcher(words) : undefined;
-      previous = previous.filter((clip) => clip.modified >= since && (!match || match(clip)));
+      // Typing often changes the query but leaves exactly the same rows.
+      // Keep that array, so the grid needn't regroup for a no-op narrowing.
+      let kept: Clip[] | undefined;
+      for (let i = 0; i < previous.length; i++) {
+        const clip = previous[i];
+        if (clip.modified >= since && (!match || match(clip))) kept?.push(clip);
+        else kept ??= previous.slice(0, i);
+      }
+      previous = kept ?? previous;
     } else {
       previous = choose(clips, { show, sort, search }, since);
     }

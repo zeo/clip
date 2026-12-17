@@ -467,6 +467,24 @@ test('Library search keeps displayed times, raw names, cross-field phrases and U
   assert.deepEqual(search('no match'), []);
 });
 
+test('Narrowing keeps visible row identity until a clip actually leaves', (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const a = clip('Racing final', now), edge = clip('Racing qualifier', now - 7 * 864e5);
+  const search = librarySearch([a, edge], 'week', 'name');
+  const first = search('r');
+  assert.equal(search('ra'), first);
+  assert.equal(search('raci'), first);
+  t.mock.timers.tick(1);
+  const narrowed = search('racing');
+  assert.deepEqual(narrowed, [a]);
+  assert.notEqual(narrowed, first);
+  assert.equal(search('racing final'), narrowed);
+  assert.deepEqual(first, [a, edge]); // earlier users of the result keep their rows
+  t.mock.timers.setTime(now);
+  assert.deepEqual(search('ra'), [a, edge]);
+});
+
 test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
   const now = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });
