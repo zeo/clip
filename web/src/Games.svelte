@@ -6,24 +6,25 @@
   import Icon from './Icon.svelte';
   import Smaller from './Smaller.svelte';
   import Thumb from './Thumb.svelte';
-  import { at, day, games, sessionCount, size, type Clip } from './types';
+  import { at, day, games, sessionCount, size, type Clip, type Game } from './types';
 
   let {
-    clips,
+    all,
+    total,
     shown,
     app,
     grouped,
     onpick,
     onopen
   }: {
-    clips: readonly Clip[];
+    all: readonly Game[];
+    total: number;
     shown: Clip[];
     app: string | null;
     grouped: boolean;
     onpick: (app: string) => void;
     onopen: (clip: Clip, list: Clip[]) => void;
   } = $props();
-  const all = $derived(games(clips));
   const listed = $derived(games(shown));
   const game = $derived(all.find((game) => game.app === app));
   const found = $derived(game && art(game.app));
@@ -61,7 +62,7 @@
   {:else}
     <h1 class="shelf">
       Games
-      <span class="shelf-note">{all.length} {all.length === 1 ? 'game' : 'games'}, {clips.length} {clips.length === 1 ? 'clip' : 'clips'}</span>
+      <span class="shelf-note">{all.length} {all.length === 1 ? 'game' : 'games'}, {total} {total === 1 ? 'clip' : 'clips'}</span>
     </h1>
     {#if all.length === 0}
       <p class="empty">A game shows up here once a clip of it is saved.</p>

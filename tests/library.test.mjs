@@ -13,7 +13,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -470,6 +470,20 @@ test('Additional search letters only revisit matches and a new snapshot starts f
   assert.deepEqual(search('other'), []);
   assert.ok(reads > 0);
   assert.deepEqual(librarySearch([hit], 'all', 'newest')('round'), [hit]);
+});
+
+test('Game sidebar and detail keep the full recording groups while cover search narrows independently', () => {
+  const shot = { ...clip('shot'), kind: 'image', app: 'Other', bytes: 42, icon: null };
+  const first = { ...clip('one'), app: 'Racing', bytes: 7, icon: 'icon.png' };
+  const second = { ...clip('two'), app: 'Racing', bytes: 11, icon: null };
+  const third = { ...clip('three'), app: 'Puzzle', bytes: 3, icon: null };
+  const items = Object.freeze([shot, first, third, second]);
+  const all = games(items);
+  const filtered = games([second]);
+  assert.deepEqual(all.map((g) => [g.app, g.icon, g.bytes]), [['Racing', 'icon.png', 18], ['Puzzle', null, 3]]);
+  assert.deepEqual(all[0].clips, [first, second]);
+  assert.deepEqual(filtered.map((g) => [g.app, g.bytes]), [['Racing', 11]]);
+  assert.equal(all[0].clips[1], filtered[0].clips[0]);
 });
 
 test('Name uses the displayed title, numeric runs, local collation, and stable ties', () => {
