@@ -1,6 +1,6 @@
 <script lang="ts">
   import Clips from './Clips.svelte';
-  import { keyFor, lastWeek, length, markWait, sentence, sessionCount, size, type Clip, type Status } from './types';
+  import { keyFor, lastWeek, length, markWait, recentSummary, sentence, size, type Clip, type Status } from './types';
 
   let {
     clips,
@@ -11,7 +11,7 @@
     onopen,
     onkeys
   }: {
-    clips: Clip[];
+    clips: readonly Clip[];
     shown: Clip[];
     status: Status;
     grouped: boolean;
@@ -20,20 +20,20 @@
     onkeys: () => void;
   } = $props();
   const since = lastWeek();
-  const recent = $derived(clips.filter((clip) => clip.modified >= since));
+  const recent = $derived(recentSummary(clips, since));
   const feed = $derived(shown.filter((clip) => clip.modified >= since));
 </script>
 
 <div class="view">
-  {#if clips.length > 0}
+  {#if recent.hasClips}
     <h1 class="shelf">
       Last 7 days
       <span class="shelf-note">
-        {recent.length} {recent.length === 1 ? 'clip' : 'clips'} in {sessionCount(recent)}
-        {sessionCount(recent) === 1 ? 'session' : 'sessions'}, <span class="mono">{size(recent.reduce((sum, clip) => sum + clip.bytes, 0))}</span>
+        {recent.count} {recent.count === 1 ? 'clip' : 'clips'} in {recent.sessions}
+        {recent.sessions === 1 ? 'session' : 'sessions'}, <span class="mono">{size(recent.bytes)}</span>
       </span>
     </h1>
-    {#if recent.length === 0}
+    {#if recent.count === 0}
       <p class="empty">Nothing saved in the last 7 days. Older clips are in the Library.</p>
     {:else if feed.length === 0}
       <p class="empty">No clips match.</p>

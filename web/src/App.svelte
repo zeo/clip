@@ -550,7 +550,7 @@
         {#if !loaded}
           <div class="view"></div>
         {:else if area === 'home'}
-          <Home clips={clips.filter((clip) => clip.kind === 'clip')} {shown} {status} grouped={view.sort === 'newest'} buffer={settings?.buffer ?? 30} onopen={open} onkeys={() => settle('hotkeys')} />
+          <Home {clips} {shown} {status} grouped={view.sort === 'newest'} buffer={settings?.buffer ?? 30} onopen={open} onkeys={() => settle('hotkeys')} />
         {:else if game || shelf === 'games'}
           <Games {clips} {shown} app={game} grouped={view.sort === 'newest'} onpick={(app) => browse('games', app)} onopen={open} />
         {:else}

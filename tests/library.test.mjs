@@ -13,12 +13,22 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, librarySearch, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, librarySearch, recentSummary, reconcile, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
+
+test('Home weekly totals count recordings, including other folders, without counting screenshots', () => {
+  const row = (kind, modified, bytes, session, source = null) => ({ kind, modified, bytes, session, source });
+  const image = row('image', 110, 128, 10);
+  const old = row('clip', 99, 50, 1);
+  assert.deepEqual(recentSummary([image], 100), { hasClips: false, count: 0, bytes: 0, sessions: 0 });
+  assert.deepEqual(recentSummary([old, image], 100), { hasClips: true, count: 0, bytes: 0, sessions: 0 });
+  const rows = [old, row('clip', 100, 25, 2), image, row('clip', 104, 35, 3, 'Other'), row('clip', 102, 80, 2)];
+  assert.deepEqual(recentSummary(rows, 100), { hasClips: true, count: 3, bytes: 140, sessions: 2 });
+});
 
 test('Library session rows keep displayed order for ranges and editor siblings', () => {
   for (const keys of [[], [9], [9, 9], [9, 9, 4, 7, 7], [9, 4, 9, 7, 4], [4, 9, 7, 9]]) {

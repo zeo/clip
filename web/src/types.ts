@@ -286,6 +286,26 @@ export function afterRemoval(clips: readonly Clip[], removed: readonly Clip[]): 
   return clips[after] ?? clips.find((clip, i) => clip !== removed[i]);
 }
 
+// Home needs weekly totals, not another list of every recording or two sets of
+// the same session IDs. Include recordings from other folders just like the feed.
+export function recentSummary(clips: readonly Clip[], since: number) {
+  const first = clips.findIndex((clip) => clip.kind === 'clip');
+  if (first < 0) return { hasClips: false, count: 0, bytes: 0, sessions: 0 };
+  let count = 0;
+  let bytes = 0;
+  const sessions = new Set<number>();
+  for (let i = first; i < clips.length; i++) {
+    const clip = clips[i];
+    if (clip.kind !== 'clip') continue;
+    if (clip.modified >= since) {
+      count++;
+      bytes += clip.bytes;
+      sessions.add(clip.session);
+    }
+  }
+  return { hasClips: true, count, bytes, sessions: sessions.size };
+}
+
 export function sessionCount(clips: Clip[]): number {
   return new Set(clips.map((clip) => clip.session)).size;
 }
