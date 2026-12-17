@@ -1,6 +1,6 @@
 <script lang="ts" module>
   import { fileSrc, invoke } from './host';
-  import { bitmap } from './pictures';
+  import { bitmap, encode } from './pictures';
   import { canvasStills, queueStill, waitForVideo, watchStill, type StillTask } from './stills';
 
   const LONG_SIDE = 640;
@@ -34,7 +34,7 @@
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
     canvas.getContext('2d')?.drawImage(from, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.82));
+    const blob = await encode(canvas, 'image/jpeg', 0.82);
     if (task.cancelled) throw task.cancelled;
     if (!blob) throw new Error('no still');
     const jpeg = new Uint8Array(await blob.arrayBuffer());

@@ -10,6 +10,16 @@ export async function bitmap(path: string): Promise<ImageBitmap> {
   return createImageBitmap(await response.blob());
 }
 
+// a canvas keeps its pixels until it's collected, and an unattached one can wait the window's whole
+// life, so one made only to write a file is emptied once the file is made
+export async function encode(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob | null> {
+  try {
+    return await new Promise<Blob | null>((done) => canvas.toBlob(done, type, quality));
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
 const made = new Map<string, string>();
 const making = new Map<string, Promise<string>>();
 
@@ -52,7 +62,7 @@ async function shrink(path: string, width: number): Promise<string> {
     context.drawImage(picture, 0, 0, canvas.width, canvas.height);
     // a photo stays a JPEG; anything else may have transparency, which a JPEG would fill with black
     const type = /\.jpe?g$/i.test(path) ? 'image/jpeg' : 'image/png';
-    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, type, 0.92));
+    const blob = await encode(canvas, type, 0.92);
     if (!blob) throw new Error('no copy');
     return URL.createObjectURL(blob);
   } finally {

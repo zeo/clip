@@ -3,6 +3,7 @@
   import { appWindow, fileSrc, invoke, listen } from './host';
   import { CANCELLED, LONGEST, gif } from './gif';
   import Icon from './Icon.svelte';
+  import { encode } from './pictures';
   import { preparePlayers } from './players';
   import { at, clock, day, size, title, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
@@ -446,7 +447,7 @@
     canvas.height = video.videoHeight;
     canvas.getContext('2d')?.drawImage(video, 0, 0);
     const out = await act('frame', async () => {
-      const png = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/png'));
+      const png = await encode(canvas, 'image/png');
       if (!png) throw new Error("couldn't draw the frame");
       const headers = { clip: encodeURIComponent(clip.path), at: String(now) };
       return invoke<string>('save_frame', new Uint8Array(await png.arrayBuffer()), { headers });
