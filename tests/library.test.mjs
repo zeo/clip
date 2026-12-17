@@ -5,7 +5,7 @@ import { libraryRows, pickRange, verticalCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { preparePlayers } from '../web/src/players.ts';
-import { queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
+import { canvasStills, queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
 const hooks = registerHooks({
@@ -142,6 +142,70 @@ test('Ordered page and row movement matches a full scan across irregular session
       }
     }
   }
+});
+
+test('Card canvases reuse equal backing sizes, supersede stale draws and close displaced snapshots', async (t) => {
+  const timers = new Map(), pending = [], snaps = [], sources = [], observed = new Set();
+  let tick = 0, observer;
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  function image(path, w, h) {
+    return { path, width: w, height: h, closed: 0, close() { this.closed++; } };
+  }
+  function canvas() {
+    return { width: 0, height: 0, draws: [], getContext() {
+      return { drawImage: (src) => { assert.ok(!src.closed); this.path = src.path; this.draws.push(src.path); } };
+    } };
+  }
+  replace('setTimeout', (cb) => { const id = ++tick; timers.set(id, cb); return id; });
+  replace('clearTimeout', (id) => timers.delete(id));
+  replace('devicePixelRatio', 1);
+  replace('document', { createElement: canvas });
+  replace('ResizeObserver', class {
+    constructor(cb) { observer = cb; }
+    observe(el) { observed.add(el); }
+    unobserve(el) { observed.delete(el); }
+  });
+  replace('createImageBitmap', async (c) => {
+    const b = image(c.path, c.width, c.height); snaps.push(b); return b;
+  });
+  const action = canvasStills((path) => {
+    const job = Promise.withResolvers();
+    pending.push(() => {
+      const b = image(path, 640, 360); sources.push(b); job.resolve(b);
+    });
+    return job.promise;
+  });
+  function resize(node, width, height) {
+    observer([{ target: node, contentRect: { width, height } }]);
+    for (const [id, cb] of timers) { timers.delete(id); cb(); }
+  }
+  const done = () => new Promise(setImmediate);
+  const a = canvas(), b = canvas();
+  const first = action(a, 'A'), second = action(b, 'A');
+  resize(a, 200, 125); resize(b, 200, 125);
+  assert.equal(pending.length, 2);
+  pending.shift()(); pending.shift()(); await done();
+  assert.deepEqual([a.path, b.path, a.width, a.height], ['A', 'A', 200, 113]);
+  assert.deepEqual(sources.map((i) => i.closed), [1, 1]);
+  assert.deepEqual(snaps.map((i) => i.closed), [1, 0]); // same key, different owned snapshots
+  for (const offset of [0.1, 0.2, 0.49]) resize(a, 200 + offset, 125 + offset);
+  assert.equal(a.draws.length, 1);
+  first.update('missing'); // now return to the already painted key before the decode resolves
+  first.update('A'); pending.shift()(); await done();
+  assert.equal(a.path, 'A'); assert.equal(a.draws.length, 1);
+  assert.equal(sources.at(-1).closed, 1);
+  resize(a, 201, 125); pending.shift()(); await done();
+  assert.equal(a.width, 201); assert.equal(a.draws.length, 2);
+  resize(a, 200, 125);
+  assert.equal(a.width, 200); assert.equal(a.draws.length, 3); // still cached and open
+  second.update('retired'); second.destroy(); pending.shift()(); await done();
+  assert.deepEqual([b.width, b.height, observed.has(b), sources.at(-1).closed], [0, 0, false, 1]);
+  first.destroy();
+  assert.equal(observed.size, 0);
 });
 
 test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
