@@ -5,6 +5,7 @@
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
   import { changeMix, preparePlayers, seekPreview } from './players';
+  import { unloadVideo } from './stills';
   import { at, clock, day, size, title, trimBounds, trimGaps, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
@@ -593,6 +594,7 @@
     <!-- svelte-ignore a11y_media_has_caption -->
     <video
       bind:this={video}
+      use:unloadVideo
       src={source}
       crossorigin="anonymous"
       muted

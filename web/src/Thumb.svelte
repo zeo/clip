@@ -1,7 +1,7 @@
 <script lang="ts" module>
   import { fileSrc, invoke } from './host';
   import { bitmap, encode } from './pictures';
-  import { canvasStills, queueStill, waitForVideo, watchStill, type StillTask } from './stills';
+  import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill, type StillTask } from './stills';
 
   const LONG_SIDE = 640;
 
@@ -42,17 +42,6 @@
   }
 
   const still = canvasStills(bitmap);
-
-  // A detached hover player can hold its decoder until garbage collection.
-  // Stop loading and discard its buffered frames as soon as the preview ends.
-  function preview(node: HTMLVideoElement) {
-    return {
-      destroy() {
-        node.removeAttribute('src');
-        node.load();
-      }
-    };
-  }
 
   async function grab(path: string, task: StillTask): Promise<string> {
     const video = document.createElement('video');
@@ -144,7 +133,7 @@
   {#if near && shown && cover}<img src={fileSrc(shown)} alt="" draggable="false" />{:else if near && shown}<canvas use:still={shown}></canvas>{:else if failed}<span class="thumb-none">No preview</span>{/if}
   {#if near && live && clip.kind === 'clip'}
     <!-- svelte-ignore a11y_media_has_caption -->
-    <video use:preview src={fileSrc(clip.path)} autoplay muted loop></video>
+    <video use:unloadVideo src={fileSrc(clip.path)} autoplay muted loop></video>
   {/if}
   {#if badge && clip.seconds > 0}<span class="duration mono">{clock(clip.seconds)}</span>{:else if badge && clip.path.toLowerCase().endsWith('.gif')}<span class="duration mono">GIF</span>{/if}
 </div>

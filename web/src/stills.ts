@@ -233,3 +233,14 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     };
   };
 }
+
+// A detached video can still hold its decoder and buffered frames. Reset
+// the resource when the editor or hover card goes away, not at a later GC.
+export function unloadVideo(node: HTMLVideoElement) {
+  return {
+    destroy() {
+      node.removeAttribute('src');
+      node.load();
+    }
+  };
+}

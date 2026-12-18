@@ -5,7 +5,7 @@ import { libraryRows, pickRange, rangePicker, verticalCard, verticalGridCard } f
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { changeMix, preparePlayers, seekPreview } from '../web/src/players.ts';
-import { canvasStills, queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
+import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
 const hooks = registerHooks({
@@ -366,6 +366,20 @@ test('A filled canvas is the size of its box and crops the picture from its midd
   assert.deepEqual(rect.map((v) => Math.round(v)), [0, 31, 1920, 558, 0, 0, 1304, 379]);
   still.destroy();
   assert.deepEqual([node.width, node.height], [0, 0]);
+});
+
+test('Closing the editor or hover preview clears the video source before releasing its decoder', () => {
+  const events = [];
+  const video = {
+    src: 'file:generated.mp4',
+    removeAttribute(name) { assert.equal(name, 'src'); events.push('clear'); delete this[name]; },
+    load() { assert.equal(this.src, undefined); events.push('release'); }
+  };
+  const action = unloadVideo(video);
+  assert.deepEqual(events, []); // an active or scrubbing player stays loaded
+  assert.ok(video.src);
+  action.destroy();
+  assert.deepEqual(events, ['clear', 'release']);
 });
 
 test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
