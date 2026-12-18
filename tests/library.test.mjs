@@ -619,6 +619,18 @@ test('Narrowing keeps visible row identity until a clip actually leaves', (t) =>
   assert.deepEqual(search('ra'), [a, edge]);
 });
 
+test('Game phrases can match without formatting the recording time', () => {
+  let checks = 0;
+  const item = {
+    ...clip('2026-07-14 08-03-19 Goal'),
+    app: 'Racing İSTANBUL',
+    get modified() { checks++; return Date.UTC(2026, 6, 14, 8, 3, 19); }
+  };
+  assert.deepEqual(choose([item], { ...names, search: 'racing i\u0307stan' }), [item]);
+  assert.equal(checks, 1); // date eligibility only, no displayed-time formatting
+  assert.deepEqual(choose([item], { ...names, search: 'goal racing' }), [item]);
+});
+
 test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
   const now = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });

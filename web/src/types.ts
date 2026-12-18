@@ -360,7 +360,27 @@ export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], numbe
 function matcher(words: string): (clip: Clip) => boolean {
   // A phrase with a space can cross field boundaries; preserve the full search
   // in that case, including its locale-sensitive displayed recording time.
-  if (words.includes(' ')) return (clip) => `${title(clip)} ${clip.name} ${clip.app}`.toLowerCase().includes(words);
+  if (words.includes(' ')) {
+    const matched = new Map<string, boolean>();
+    let checks = 0, gamePhrase = false;
+    return (clip) => {
+      const app = clip.app;
+      // Try the usual game-name search first; if none of the first rows match
+      // their app, don't keep probing on filename-only or cross-field phrases.
+      if (gamePhrase || checks++ < 32) {
+        let hit = matched.get(app);
+        if (hit === undefined) {
+          hit = app.toLowerCase().includes(words);
+          if (matched.size < 32) matched.set(app, hit);
+        }
+        if (hit) {
+          gamePhrase = true;
+          return true;
+        }
+      }
+      return `${title(clip)} ${clip.name} ${app}`.toLowerCase().includes(words);
+    };
+  }
   return (clip) => {
     const name = clip.name;
     if (name.toLowerCase().includes(words) || clip.app.toLowerCase().includes(words)) return true;
