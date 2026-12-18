@@ -116,12 +116,11 @@ export function waitForVideo(video: HTMLVideoElement, event: 'loadeddata' | 'see
 }
 
 // Each window shares a bounded cache; each mounted card owns its displayed canvas.
-export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>) {
+export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>, keep = 96) {
   // a card's still is drawn into a canvas the size it shows at, whose pixels go with the card; an
   // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. The last
-  // few drawn are kept at that size, so a card shown again draws without decoding
+  // `keep` drawn are kept at that size, so a card shown again draws without decoding
   const drawn = new Map<string, ImageBitmap>();
-  const KEEP = 96;
 
   function keepDrawn(key: string, copy: ImageBitmap) {
     const previous = drawn.get(key);
@@ -129,7 +128,7 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     drawn.delete(key);
     drawn.set(key, copy);
     for (const [old, gone] of drawn) {
-      if (drawn.size <= KEEP) break;
+      if (drawn.size <= keep) break;
       drawn.delete(old);
       gone.close();
     }
@@ -194,7 +193,7 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
       } finally {
         picture.close();
       }
-      keepDrawn(key, await createImageBitmap(node));
+      if (keep) keepDrawn(key, await createImageBitmap(node));
     }
     boxes.set(node, (next) => {
       const drawing = box?.width && box.height;

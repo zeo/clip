@@ -1,12 +1,22 @@
 <script lang="ts">
   import { fileSrc, invoke } from './host';
   import Icon from './Icon.svelte';
+  import { bitmap } from './pictures';
+  import { canvasStills } from './stills';
   import { at, day, size, title, type Clip } from './types';
   import { discard, say, star } from './view.svelte';
 
   let { clip, prev, next, onopen, onclose }: { clip: Clip; prev?: Clip; next?: Clip; onopen: (clip: Clip) => void; onclose: () => void } = $props();
   let picture = $state<{ width: number; height: number } | null>(null);
   const gif = $derived(clip.path.toLowerCase().endsWith('.gif'));
+
+  // a screenshot is drawn into a canvas the size it shows at, whose pixels go with this page, as an
+  // <img> would keep it decoded at full size until the window closes; a gif keeps its <img> to play
+  const still = canvasStills(async (path, cancelled) => {
+    const decoded = await bitmap(path, cancelled);
+    picture = { width: decoded.width, height: decoded.height };
+    return decoded;
+  }, 0);
 
   function run(command: string, args: Record<string, unknown>, done?: string) {
     invoke(command, args).then(
@@ -73,15 +83,19 @@
 
 <div class="theater">
   <div class="screen">
-    <img
-      src={fileSrc(clip.path)}
-      alt={title(clip)}
-      draggable="false"
-      onload={(e) => {
-        const img = e.currentTarget as HTMLImageElement;
-        picture = { width: img.naturalWidth, height: img.naturalHeight };
-      }}
-    />
+    {#if gif}
+      <img
+        src={fileSrc(clip.path)}
+        alt={title(clip)}
+        draggable="false"
+        onload={(e) => {
+          const img = e.currentTarget as HTMLImageElement;
+          picture = { width: img.naturalWidth, height: img.naturalHeight };
+        }}
+      />
+    {:else}
+      <canvas use:still={clip.path}></canvas>
+    {/if}
   </div>
   <aside class="inspector">
     <section class="panel">
