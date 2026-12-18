@@ -224,7 +224,8 @@ pub fn still(from: &Path, long_side: u32, quality: f32, to: &Path) -> windows::c
         let mut pixels = vec![0; width as usize * height as usize * 4];
         scaler.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
         // premultiplied colour is the picture blended onto black, so its alpha just goes
-        let bgr: Vec<u8> = pixels.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+        let bgr: Vec<u8> =
+            pixels.as_chunks::<4>().0.iter().flat_map(|&[blue, green, red, _]| [blue, green, red]).collect();
         let bitmap = factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat24bppBGR, width * 3, &bgr)?;
         save(&factory, &bitmap, Image::Jpeg(quality), Some(GUID_WICPixelFormat24bppBGR), to)
     }
