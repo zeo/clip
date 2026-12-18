@@ -13,7 +13,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -370,6 +370,17 @@ test('Mute and solo keep unaffected audio running while joining tracks align to 
   calls.length = 0;
   changeMix(lanes, [1, 2, 3], [1, 3], 15, start);
   assert.deepEqual(calls, [['pause', 2], ['pause', 1], ['pause', 3]]);
+});
+
+test('Trim limits respect the nearest untouched parts; shaded gaps preserve range boundaries', () => {
+  const others = Object.freeze([[7, 8], [0, 3], [9, 10], [2, 4], [6, 6.5]]);
+  assert.deepEqual(trimBounds(others, 4, 6, 11), { lo: 4, hi: 6 });
+  assert.deepEqual(trimBounds(others, 0, 0, 11), { lo: 0, hi: 0 });
+  assert.deepEqual(trimBounds(others, 8, 11, 11), { lo: 8, hi: 11 });
+  assert.deepEqual(trimBounds([], 0, 5, 5), { lo: 0, hi: 5 });
+  assert.deepEqual(trimGaps([[1, 2], [2, 4], [4.5, 7]], 11), [[0, 1], [4, 4.5], [7, 11]]);
+  assert.deepEqual(trimGaps([], 7), [[0, 7]]);
+  assert.deepEqual(trimGaps([[0, 4]], 4), []);
 });
 
 test('Scrubbing skips only repeated paused-frame requests; other seeks still run', () => {

@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
   import { changeMix, preparePlayers, seekPreview } from './players';
-  import { at, clock, day, size, title, type Clip, type Track } from './types';
+  import { at, clock, day, size, title, trimBounds, trimGaps, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
   let {
@@ -95,10 +95,10 @@
   const source = $derived(fileSrc(clip.path) + (version ? `?v=${version}` : ''));
   const parts = $derived([...others, [start, end] as [number, number]].sort((a, b) => a[0] - b[0]));
   const kept = $derived(parts.reduce((sum, [a, b]) => sum + b - a, 0));
-  const gaps = $derived([0, ...parts.flat(), duration].flatMap((t, i, edges) => (i % 2 === 0 && edges[i + 1] > t ? [[t, edges[i + 1]]] : [])));
-  // the part moving can't run into its neighbours
-  const lo = $derived(Math.max(0, ...others.filter(([, b]) => b <= start).map(([, b]) => b)));
-  const hi = $derived(Math.min(duration, ...others.filter(([a]) => a >= end).map(([a]) => a)));
+  const gaps = $derived(trimGaps(parts, duration));
+  const bounds = $derived(trimBounds(others, start, end, duration));
+  const lo = $derived(bounds.lo);
+  const hi = $derived(bounds.hi);
   const long = $derived(animated && end - start > LONGEST);
   const soloed = $derived(lanes.some((lane) => lane.solo));
   const audible = $derived(lanes.flatMap((lane, i) => ((soloed ? lane.solo : !lane.muted) ? [i] : [])));

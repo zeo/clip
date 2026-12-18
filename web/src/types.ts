@@ -424,6 +424,29 @@ export function choose(clips: readonly Clip[], query: Query, since = shelfStarts
   return order ? kept.sort(order) : kept;
 }
 
+// The trim handles can only move inside their nearest untouched ranges.
+// Compute both limits without allocating or spreading temporary lists.
+export function trimBounds(parts: readonly (readonly [number, number])[], start: number, end: number, duration: number) {
+  let lo = 0;
+  let hi = duration;
+  for (const [a, b] of parts) {
+    if (b <= start) lo = Math.max(lo, b);
+    if (a >= end) hi = Math.min(hi, a);
+  }
+  return { lo, hi };
+}
+
+export function trimGaps(parts: readonly (readonly [number, number])[], duration: number) {
+  const gaps: [number, number][] = [];
+  let after = 0;
+  for (const [a, b] of parts) {
+    if (a > after) gaps.push([after, a]);
+    after = b;
+  }
+  if (duration > after) gaps.push([after, duration]);
+  return gaps;
+}
+
 export function sentence(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
