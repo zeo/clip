@@ -116,7 +116,7 @@ export function waitForVideo(video: HTMLVideoElement, event: 'loadeddata' | 'see
 }
 
 // Each window shares a bounded cache; each mounted card owns its displayed canvas.
-export function canvasStills(bitmap: (path: string) => Promise<ImageBitmap>) {
+export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>) {
   // a card's still is drawn into a canvas the size it shows at, whose pixels go with the card; an
   // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. The last
   // few drawn are kept at that size, so a card shown again draws without decoding
@@ -182,7 +182,7 @@ export function canvasStills(bitmap: (path: string) => Promise<ImageBitmap>) {
         painted = key;
         return;
       }
-      const picture = await bitmap(path).catch(() => null);
+      const picture = await bitmap(path, () => mine !== turn).catch(() => null);
       if (!picture) return;
       try {
         if (mine !== turn) return;

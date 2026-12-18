@@ -4,10 +4,16 @@ import { fileSrc } from './host';
 // closes. createImageBitmap's pixels go when it's closed, so a picture that is only ever drawn
 // smaller is decoded that way, once, and only a copy of the size it's drawn at is kept.
 
-export async function bitmap(path: string): Promise<ImageBitmap> {
+const left = new Error('left card before decoding');
+
+export async function bitmap(path: string, cancelled?: () => boolean): Promise<ImageBitmap> {
   const response = await fetch(fileSrc(path));
   if (!response.ok) throw new Error(`can't read ${path}`);
-  return createImageBitmap(await response.blob());
+  const bytes = await response.blob();
+  // Scrolling can retire the card while its asset is being read. Don't
+  // create a full-size bitmap that the caller would just close again.
+  if (cancelled?.()) throw left;
+  return createImageBitmap(bytes);
 }
 
 // a canvas keeps its pixels until it's collected, and an unattached one can wait the window's whole

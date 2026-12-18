@@ -7,7 +7,7 @@
 
   // decoded without new Image(), whose full-size pixels ceri would keep until the window closes
   async function picture(path: string, task: StillTask): Promise<string> {
-    const image = await bitmap(path);
+    const image = await bitmap(path, () => !!task.cancelled);
     const release = once(() => image.close());
     try {
       return await keep(path, image, image.width, image.height, task, release);
