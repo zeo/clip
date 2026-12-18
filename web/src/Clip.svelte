@@ -4,7 +4,7 @@
   import { CANCELLED, LONGEST, cancelGif, gif, type GifTask } from './gif';
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
-  import { preparePlayers } from './players';
+  import { changeMix, preparePlayers } from './players';
   import { at, clock, day, size, title, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
@@ -189,15 +189,20 @@
     for (const lane of lanes) lane.audio.pause();
   }
 
+  function playAudio(audio: HTMLAudioElement, time: number) {
+    audio.currentTime = time;
+    audio.playbackRate = rate;
+    audio.play().catch((e) => e.name === 'AbortError' || say(`Can't play the sound: ${e.message ?? e}`, true));
+  }
+
   function sound() {
     silence();
     if (!video || video.paused) return;
+    const time = video.currentTime;
     for (const i of audible) {
       const audio = lanes[i].audio;
-      if (video.currentTime >= audio.duration) continue;
-      audio.currentTime = video.currentTime;
-      audio.playbackRate = rate;
-      audio.play().catch((e) => e.name === 'AbortError' || say(`Can't play the sound: ${e.message ?? e}`, true));
+      if (time >= audio.duration) continue;
+      playAudio(audio, time);
     }
   }
 
@@ -313,8 +318,10 @@
   }
 
   function setLane(i: number, change: Partial<Pick<Lane, 'muted' | 'solo'>>) {
+    const before = audible;
     Object.assign(lanes[i], change);
-    sound();
+    if (!video || video.paused || video.seeking) return sound();
+    changeMix(lanes, before, audible, video.currentTime, playAudio);
   }
 
   function setMarks(marks: number[]) {

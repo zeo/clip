@@ -4,7 +4,7 @@ import test from 'node:test';
 import { libraryRows, pickRange, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
-import { preparePlayers } from '../web/src/players.ts';
+import { changeMix, preparePlayers } from '../web/src/players.ts';
 import { canvasStills, queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
@@ -352,6 +352,24 @@ test('Video waits detach on cancellation, load failure and success', async () =>
     assert.equal(video[handler], null);
     assert.equal(video.onerror, null);
   }
+});
+
+test('Mute and solo keep unaffected audio running while joining tracks align to the video', () => {
+  const calls = [];
+  const lanes = [15, 15, 3, 15].map((duration, i) => ({
+    audio: { i, duration, paused: i > 1, pause() { this.paused = true; calls.push(['pause', i]); } }
+  }));
+  function start(audio, time) { audio.paused = false; calls.push(['start', audio.i, time]); }
+  changeMix(lanes, [0, 1], [1, 2, 3], 8, start);
+  assert.deepEqual(calls, [['pause', 0], ['start', 3, 8]]);
+  assert.deepEqual(lanes.map((x) => x.audio.paused), [true, false, true, false]);
+  calls.length = 0;
+  lanes[1].audio.paused = true; // Retry a selected track that failed to start before.
+  changeMix(lanes, [1, 2, 3], [1, 2, 3], 9, start);
+  assert.deepEqual(calls, [['start', 1, 9]]);
+  calls.length = 0;
+  changeMix(lanes, [1, 2, 3], [1, 3], 15, start);
+  assert.deepEqual(calls, [['pause', 2], ['pause', 1], ['pause', 3]]);
 });
 
 test('Stepping away releases pending track players without touching the next load', async (t) => {

@@ -36,3 +36,23 @@ export function preparePlayers(sources: string[]) {
   }
   return { players, ready, release };
 }
+
+// Re-anchor only a track that is joining the mix. A mute/solo click should not
+// restart decoders for tracks that are already audible and in sync.
+export function changeMix(
+  lanes: readonly { audio: HTMLAudioElement }[],
+  before: readonly number[],
+  after: readonly number[],
+  time: number,
+  start: (audio: HTMLAudioElement, time: number) => void
+) {
+  for (const i of before) if (!after.includes(i)) lanes[i].audio.pause();
+  for (const i of after) {
+    const { audio } = lanes[i];
+    if (time >= audio.duration) {
+      if (!audio.paused) audio.pause();
+    } else if (audio.paused || !before.includes(i)) {
+      start(audio, time);
+    }
+  }
+}
