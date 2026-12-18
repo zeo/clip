@@ -58,8 +58,8 @@ const WM_PLAY: u32 = WM_APP + 4;
 // the window closed
 const WM_CLOSED: u32 = WM_APP + 5;
 const RECORDER_MS: u32 = 250;
-// a closed window's teardown still touches pages after ceri's own trims, so this long after
-// it closes the working set is trimmed once more
+// start-up and a closed window's teardown still touch pages after ceri's own trims, so this
+// long after either the working set is trimmed once more while no window is open
 const SETTLED_MS: u32 = 10_000;
 // the long side and jpeg quality of the window's stills, as Thumb.svelte makes a video's
 const STILL_SIDE: u32 = 640;
@@ -872,7 +872,7 @@ fn record(
     let (bound, held, paused) = (RefCell::new(Vec::<Bound>::new()), Cell::new(false), Cell::new(false));
     let tray = app.tray().expect("the tray is made before clip starts");
     let taping_since = Cell::new(0u64);
-    let settling = Cell::new(0usize);
+    let settling = Cell::new(unsafe { SetTimer(None, 0, SETTLED_MS, None) });
     let rebind = || {
         let mut bound = bound.borrow_mut();
         for id in HOTKEY..HOTKEY + bound.len() {
