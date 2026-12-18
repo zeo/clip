@@ -2,19 +2,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, HSTRING, PWSTR};
-use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
-    IWICBitmapSource, IWICImagingFactory, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -171,7 +175,7 @@ pub fn save_icon(pid: u32, to: &Path) -> Result<(), String> {
         let written = (|| {
             let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let bitmap = factory.CreateBitmapFromHICON(icon)?;
-            write_png(&factory, &bitmap, None, to)
+            save(&factory, &bitmap, Image::Png, None, to)
         })();
         let _ = DestroyIcon(icon);
         written.map_err(|e| e.to_string())
@@ -184,13 +188,57 @@ pub fn png(width: u32, height: u32, bgra: &[u8], to: &Path) -> windows::core::Re
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let bitmap = factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, width * 4, bgra)?;
         // the alpha is all opaque, and dropping it saves a quarter of the file
-        write_png(&factory, &bitmap, Some(GUID_WICPixelFormat24bppBGR), to)
+        save(&factory, &bitmap, Image::Png, Some(GUID_WICPixelFormat24bppBGR), to)
     }
 }
 
-unsafe fn write_png(
+/// Saves the first frame of the picture at `from` as a jpeg at most `long_side` pixels long,
+/// blended onto black where it's transparent.
+pub fn still(from: &Path, long_side: u32, quality: f32, to: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(
+            &HSTRING::from(from),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let scale = (f64::from(long_side) / f64::from(width.max(height))).min(1.0);
+        let fit = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+        let (width, height) = (fit(width), fit(height));
+        // scaled premultiplied, so transparent pixels don't bleed their hidden colour into the edges
+        let premultiplied = factory.CreateFormatConverter()?;
+        premultiplied.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&premultiplied, width, height, WICBitmapInterpolationModeFant)?;
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        scaler.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+        // premultiplied colour is the picture blended onto black, so its alpha just goes
+        let bgr: Vec<u8> = pixels.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+        let bitmap = factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat24bppBGR, width * 3, &bgr)?;
+        save(&factory, &bitmap, Image::Jpeg(quality), Some(GUID_WICPixelFormat24bppBGR), to)
+    }
+}
+
+enum Image {
+    Png,
+    Jpeg(f32),
+}
+
+unsafe fn save(
     factory: &IWICImagingFactory,
     source: &IWICBitmapSource,
+    image: Image,
     pixels: Option<windows::core::GUID>,
     to: &Path,
 ) -> windows::core::Result<()> {
@@ -200,12 +248,21 @@ unsafe fn write_png(
     let written = (|| {
         let stream = factory.CreateStream()?;
         stream.InitializeFromFilename(&HSTRING::from(part.as_path()), GENERIC_WRITE.0)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        let container = match image {
+            Image::Png => GUID_ContainerFormatPng,
+            Image::Jpeg(_) => GUID_ContainerFormatJpeg,
+        };
+        let encoder = factory.CreateEncoder(&container, std::ptr::null())?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let (mut frame, mut options) = (None, None);
+        encoder.CreateNewFrame(&mut frame, &mut options)?;
         let frame = frame.ok_or_else(windows::core::Error::empty)?;
-        frame.Initialize(None)?;
+        if let (Image::Jpeg(quality), Some(options)) = (image, &options) {
+            let name = w!("ImageQuality");
+            let option = PROPBAG2 { pstrName: PWSTR(name.as_ptr().cast_mut()), ..Default::default() };
+            options.Write(1, &option, &VARIANT::from(quality))?;
+        }
+        frame.Initialize(options.as_ref())?;
         if let Some(mut pixels) = pixels {
             frame.SetPixelFormat(&mut pixels)?;
         }
@@ -368,6 +425,60 @@ mod tests {
         assert!(covers(rect(1912, -8, 4488, 1448), monitor));
         assert!(!covers(rect(1912, -8, 4488, 1400), monitor));
         assert!(!covers(rect(0, 0, 1920, 1080), monitor));
+    }
+
+    #[test]
+    fn a_still_fits_its_long_side_and_is_blended_onto_black() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let dir = std::env::temp_dir().join(format!("clip-still-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (picture, jpeg) = (dir.join("shot.png"), dir.join("still.jpg"));
+        // a fully transparent blue left half, which shows black, and an opaque red right half
+        let (width, height) = (1280, 720);
+        let bgra: Vec<u8> = (0..width * height)
+            .flat_map(|i| if i % width < width / 2 { [255, 0, 0, 0] } else { [0, 0, 255, 255] })
+            .collect();
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let pixels = unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let bitmap =
+                factory.CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, width * 4, &bgra).unwrap();
+            save(&factory, &bitmap, Image::Png, None, &picture).unwrap();
+            still(&picture, 640, 0.82, &jpeg).unwrap();
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    &HSTRING::from(jpeg.as_path()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .unwrap();
+            let frame = decoder.GetFrame(0).unwrap();
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height).unwrap();
+            assert_eq!((width, height), (640, 360));
+            let converter = factory.CreateFormatConverter().unwrap();
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .unwrap();
+            let mut pixels = vec![0; 640 * 360 * 4];
+            converter.CopyPixels(std::ptr::null(), 640 * 4, &mut pixels).unwrap();
+            pixels
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |x: usize, y: usize| <[u8; 3]>::try_from(&pixels[(y * 640 + x) * 4..][..3]).unwrap();
+        let [blue, green, red] = at(100, 180);
+        assert!(blue < 8 && green < 8 && red < 8, "{:?}", at(100, 180));
+        let [blue, green, red] = at(540, 180);
+        assert!(blue < 16 && green < 16 && red > 240, "{:?}", at(540, 180));
     }
 
     #[test]

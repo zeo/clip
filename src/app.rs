@@ -61,6 +61,9 @@ const RECORDER_MS: u32 = 250;
 // a closed window's teardown still touches pages after ceri's own trims, so this long after
 // it closes the working set is trimmed once more
 const SETTLED_MS: u32 = 10_000;
+// the long side and jpeg quality of the window's stills, as Thumb.svelte makes a video's
+const STILL_SIDE: u32 = 640;
+const STILL_QUALITY: f32 = 0.82;
 const WAITING: &str = "waiting for a game";
 const PAUSED: &str = "paused";
 const SAVE: usize = 1;
@@ -724,6 +727,7 @@ fn commands(app: ceri::App) -> ceri::App {
             ceri::command!(|call, paths: Vec<PathBuf>| drag_out(&call.window, shared()?, paths)),
         )
         .blocking_json_command("save_thumb", ceri::command!(|call| save_thumb(shared()?, call)))
+        .blocking_json_command("image_still", ceri::command!(|path: PathBuf| image_still(shared()?, path)))
         .blocking_json_command("track_audio", ceri::command!(|path: PathBuf| track_audio(shared()?, path)))
         .blocking_json_command(
             "export",
@@ -1925,19 +1929,31 @@ fn drag_out(window: &str, shared: &Shared, paths: Vec<PathBuf>) -> Result<(), St
 
 fn save_thumb(shared: &Shared, call: &CommandCall) -> Result<PathBuf, String> {
     let path = call.header("clip").and_then(unescape).map(PathBuf::from).ok_or("the still came without its clip")?;
-    listed(shared, &path)?;
     let jpeg = call.body.as_deref().ok_or("the still has to come as bytes")?;
     if !jpeg.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Err("a still has to be a jpeg".into());
     }
-    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    let thumb = thumb_for(shared, &path)?;
+    std::fs::write(&thumb, jpeg).map_err(|e| e.to_string())?;
+    Ok(thumb)
+}
+
+/// The still of a screenshot or GIF, scaled here so the window never holds its full-size pixels.
+fn image_still(shared: &Shared, path: PathBuf) -> Result<PathBuf, String> {
+    let thumb = thumb_for(shared, &path)?;
+    blocking(|| focus::still(&path, STILL_SIDE, STILL_QUALITY, &thumb).map_err(|e| e.to_string()))?;
+    Ok(thumb)
+}
+
+/// Where the still of the library file at `path` goes, as it is now.
+fn thumb_for(shared: &Shared, path: &Path) -> Result<PathBuf, String> {
+    listed(shared, path)?;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let modified = meta.modified().map_err(|e| e.to_string())?;
     let modified = modified.duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
     let thumbs = shared.cache.join("thumbs");
-    let thumb = library::thumb(&thumbs, &path, modified, meta.len());
     std::fs::create_dir_all(&thumbs).map_err(|e| e.to_string())?;
-    std::fs::write(&thumb, jpeg).map_err(|e| e.to_string())?;
-    Ok(thumb)
+    Ok(library::thumb(&thumbs, path, modified, meta.len()))
 }
 
 /// A game's cover, hero and logo as far as they're on disk. Missing ones are fetched in the background

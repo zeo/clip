@@ -5,17 +5,6 @@
 
   const LONG_SIDE = 640;
 
-  // decoded without new Image(), whose full-size pixels ceri would keep until the window closes
-  async function picture(path: string, task: StillTask): Promise<string> {
-    const image = await bitmap(path, () => !!task.cancelled);
-    const release = once(() => image.close());
-    try {
-      return await keep(path, image, image.width, image.height, task, release);
-    } finally {
-      release();
-    }
-  }
-
   function once(run: () => void): () => void {
     let released = false;
     return () => {
@@ -129,7 +118,8 @@
     } else if (!made && !failed && !cancel) {
       const { path, kind } = clip;
       cancel = queueStill(
-        (task) => (kind === 'image' ? picture(path, task) : grab(path, task)),
+        // the host scales a screenshot or GIF itself, so the window never decodes it at full size
+        (task) => (kind === 'image' ? invoke<string>('image_still', { path }) : grab(path, task)),
         (thumb) => (made = thumb),
         () => (failed = true)
       );
