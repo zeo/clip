@@ -4,7 +4,7 @@ import test from 'node:test';
 import { libraryRows, pickRange, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
-import { changeMix, preparePlayers } from '../web/src/players.ts';
+import { changeMix, preparePlayers, seekPreview } from '../web/src/players.ts';
 import { canvasStills, queueStill, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
@@ -370,6 +370,23 @@ test('Mute and solo keep unaffected audio running while joining tracks align to 
   calls.length = 0;
   changeMix(lanes, [1, 2, 3], [1, 3], 15, start);
   assert.deepEqual(calls, [['pause', 2], ['pause', 1], ['pause', 3]]);
+});
+
+test('Scrubbing skips only repeated paused-frame requests; other seeks still run', () => {
+  const requests = [];
+  let current = 0;
+  const video = { paused: true, get currentTime() { return current; }, set currentTime(t) { current = t; requests.push(t); } };
+  seekPreview(video, 2, 60, true);
+  seekPreview(video, 2, 60, true);
+  seekPreview(video, 2 + 1 / 60, 60, true);
+  assert.deepEqual(requests, [2 + 0.25 / 60, 2 + 1.25 / 60]);
+  seekPreview(video, 2 + 1 / 60, 60, false); // keyboard, mark, or loop seek
+  video.paused = false;
+  seekPreview(video, 2 + 1 / 60, 60, true);
+  video.paused = true;
+  current = 0; // the decoder hasn't accepted the old target
+  seekPreview(video, 2 + 1 / 60, 60, true);
+  assert.equal(requests.length, 5);
 });
 
 test('Stepping away releases pending track players without touching the next load', async (t) => {

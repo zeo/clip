@@ -56,3 +56,10 @@ export function changeMix(
     }
   }
 }
+
+// Put the playhead just into the requested frame. Pointer events can report
+// the same paused frame many times; don't queue another decoder seek for it.
+export function seekPreview(video: HTMLVideoElement, time: number, fps: number, repeat: boolean) {
+  const target = time + 0.25 / fps;
+  if (!repeat || !video.paused || video.currentTime !== target) video.currentTime = target;
+}

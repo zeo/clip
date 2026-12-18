@@ -4,7 +4,7 @@
   import { CANCELLED, LONGEST, cancelGif, gif, type GifTask } from './gif';
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
-  import { changeMix, preparePlayers } from './players';
+  import { changeMix, preparePlayers, seekPreview } from './players';
   import { at, clock, day, size, title, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
@@ -248,11 +248,11 @@
 
   const snap = (t: number) => Math.min(duration, Math.max(0, Math.round(t * fps) / fps));
 
-  function seek(t: number) {
+  function seek(t: number, repeat = false) {
     if (!video) return;
-    // a hair past the frame's start so the webview shows that frame, not the one before
-    video.currentTime = snap(t) + 0.25 / fps;
-    now = snap(t);
+    const time = snap(t);
+    seekPreview(video, time, fps, repeat);
+    now = time;
     choose(now);
   }
 
@@ -351,11 +351,15 @@
     event.stopPropagation();
     const target = event.currentTarget as HTMLElement;
     target.setPointerCapture(event.pointerId);
+    let last: number | undefined;
     const move = (e: PointerEvent) => {
       const t = timeAt(e);
       if (what === 'in') start = Math.max(lo, Math.min(t, end - 1 / fps));
       else if (what === 'out') end = Math.min(hi, Math.max(t, start + 1 / fps));
-      else seek(t);
+      else {
+        seek(t, last === t);
+        last = t;
+      }
     };
     move(event);
     target.onpointermove = move;
