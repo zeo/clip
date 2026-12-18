@@ -6,9 +6,10 @@
   import Clips from './Clips.svelte';
   import Games from './Games.svelte';
   import Home from './Home.svelte';
+  import { bitmap } from './pictures';
   import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
-  import Smaller from './Smaller.svelte';
+  import { canvasStills } from './stills';
   import { chord, does, games, GB, length, librarySearch, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
@@ -93,6 +94,8 @@
   const counts = $derived(shelfCounts(clips));
   const failed = $derived(!status.recording && !status.paused && !['starting', 'waiting for a game'].includes(status.message));
   const hero = $derived(status.recording ? art(status.app)?.hero : null);
+  // the hero behind the recording chip is drawn at the chip's size, not kept decoded as the 3840 px file
+  const strip = canvasStills(bitmap, 0, true);
   const crumbs = $derived(
     area === 'home' ? ['Home'] : ['Library', game ?? (shelf === 'games' ? 'Games' : shelves.find(([id]) => id === shelf)?.[1] ?? '')]
   );
@@ -310,8 +313,7 @@
         title={sentence(status.message)}
         onclick={openQuick}
       >
-        <!-- a strip at most 340 px wide, so a copy that size, not the 3840 px hero -->
-        {#if hero}<Smaller path={hero} width={Math.ceil(340 * devicePixelRatio)} />{/if}
+        {#if hero}<canvas use:strip={hero}></canvas>{/if}
         <span class="dot"></span>
         <span class="now-text">
           {#if status.recording}Recording <b>{status.app}</b>{:else if status.paused}Paused{:else}{sentence(status.message)}{/if}

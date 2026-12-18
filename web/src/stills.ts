@@ -116,7 +116,9 @@ export function waitForVideo(video: HTMLVideoElement, event: 'loadeddata' | 'see
 }
 
 // Each window shares a bounded cache; each mounted card owns its displayed canvas.
-export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>, keep = 96) {
+// `fill` crops the picture to the box from its middle, as object-fit: cover does, where otherwise all
+// of it is drawn as large as fits
+export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>, keep = 96, fill = false) {
   // a card's still is drawn into a canvas the size it shows at, whose pixels go with the card; an
   // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. The last
   // `keep` drawn are kept at that size, so a card shown again draws without decoding
@@ -139,18 +141,20 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
   // two canvases emptied after, as a new canvas would keep its pixels until it's collected
   let halves: HTMLCanvasElement[] | undefined;
 
-  function drawSmaller(node: HTMLCanvasElement, picture: ImageBitmap) {
+  function drawSmaller(node: HTMLCanvasElement, picture: ImageBitmap, [x, y, w, h]: number[]) {
     let source: CanvasImageSource = picture;
     let [width, height] = [picture.width, picture.height];
     halves ??= [document.createElement('canvas'), document.createElement('canvas')];
-    for (let i = 0; width >= node.width * 2 && height >= node.height * 2; i++) {
+    const fits = () => (w * width) / picture.width >= node.width * 2 && (h * height) / picture.height >= node.height * 2;
+    for (let i = 0; fits(); i++) {
       const half = halves[i % 2];
       [width, height] = [Math.floor(width / 2), Math.floor(height / 2)];
       [half.width, half.height] = [width, height];
       half.getContext('2d')?.drawImage(source, 0, 0, width, height);
       source = half;
     }
-    node.getContext('2d')?.drawImage(source, 0, 0, node.width, node.height);
+    const [across, down] = [width / picture.width, height / picture.height];
+    node.getContext('2d')?.drawImage(source, x * across, y * down, w * across, h * down, 0, 0, node.width, node.height);
     for (const half of halves) half.width = half.height = 0;
   }
 
@@ -167,7 +171,7 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     async function draw() {
       if (!box?.width || !box.height) return;
       const mine = ++turn;
-      const [width, height] = [box.width, box.height].map((side) => Math.round(side * devicePixelRatio));
+      const [width, height] = [box.width, box.height].map((side) => Math.max(1, Math.round(side * devicePixelRatio)));
       const key = `${width}x${height} ${path}`;
       // ResizeObserver reports CSS pixels, but two distinct boxes can have the same backing pixels.
       // Still advance the turn: a pending draw at a different size must not replace this one.
@@ -185,10 +189,17 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
       if (!picture) return;
       try {
         if (mine !== turn) return;
-        const scale = Math.min(1, width / picture.width, height / picture.height);
-        node.width = Math.max(1, Math.round(picture.width * scale));
-        node.height = Math.max(1, Math.round(picture.height * scale));
-        drawSmaller(node, picture);
+        if (fill) {
+          const scale = Math.max(width / picture.width, height / picture.height);
+          [node.width, node.height] = [width, height];
+          const [w, h] = [Math.min(picture.width, width / scale), Math.min(picture.height, height / scale)];
+          drawSmaller(node, picture, [(picture.width - w) / 2, (picture.height - h) / 2, w, h]);
+        } else {
+          const scale = Math.min(1, width / picture.width, height / picture.height);
+          node.width = Math.max(1, Math.round(picture.width * scale));
+          node.height = Math.max(1, Math.round(picture.height * scale));
+          drawSmaller(node, picture, [0, 0, picture.width, picture.height]);
+        }
         painted = key;
       } finally {
         picture.close();

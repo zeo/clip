@@ -341,6 +341,33 @@ test('Card canvases reuse equal backing sizes, supersede stale draws and close d
   assert.equal(observed.size, 0);
 });
 
+test('A filled canvas is the size of its box and crops the picture from its middle as cover does', async (t) => {
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  let observer;
+  function canvas() {
+    return { width: 0, height: 0, draws: [], getContext() { return { drawImage: (...args) => this.draws.push(args) }; } };
+  }
+  replace('devicePixelRatio', 1);
+  replace('document', { createElement: canvas });
+  replace('ResizeObserver', class { constructor(cb) { observer = cb; } observe() {} unobserve() {} });
+  const hero = { width: 3840, height: 1240, closed: 0, close() { this.closed++; } };
+  const node = canvas();
+  const still = canvasStills(async () => hero, 0, true)(node, 'hero.jpg');
+  observer([{ target: node, contentRect: { width: 1304, height: 379 } }]);
+  await new Promise(setImmediate);
+  assert.deepEqual([node.width, node.height, hero.closed], [1304, 379, 1]);
+  // halved once to 1920x620, then the middle 1920x558 of that, as 1304/3840 is the larger scale
+  const [[half, ...rect]] = node.draws;
+  assert.deepEqual([half.width, half.height], [0, 0]);
+  assert.deepEqual(rect.map((v) => Math.round(v)), [0, 31, 1920, 558, 0, 0, 1304, 379]);
+  still.destroy();
+  assert.deepEqual([node.width, node.height], [0, 0]);
+});
+
 test('Leaving a card skips its pending still, cancels an active one and keeps the new queue in order', async () => {
   const events = [];
   const first = Promise.withResolvers();

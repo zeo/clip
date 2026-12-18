@@ -1,10 +1,18 @@
+<script lang="ts" module>
+  import { bitmap } from './pictures';
+  import { canvasStills } from './stills';
+
+  // the hero is drawn at the size the banner shows it and goes with the page, as an <img> would
+  // keep it decoded until the window closes
+  const hero = canvasStills(bitmap, 0, true);
+</script>
+
 <script lang="ts">
   import { fileSrc } from './host';
   import { art } from './art.svelte';
   import Clips from './Clips.svelte';
   import Cover from './Cover.svelte';
   import Icon from './Icon.svelte';
-  import Smaller from './Smaller.svelte';
   import Thumb from './Thumb.svelte';
   import { at, day, games, sessionCount, size, type Clip, type Game } from './types';
 
@@ -37,8 +45,7 @@
     {@const list = shown.filter((clip) => clip.app === game.app)}
     <header class="banner">
       {#if found?.hero}
-        <!-- the banner is never wider than the screen -->
-        <Smaller path={found.hero} width={Math.ceil(Math.max(screen.width, innerWidth) * devicePixelRatio)} />
+        <canvas use:hero={found.hero}></canvas>
       {:else}
         {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
       {/if}

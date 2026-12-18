@@ -1,5 +1,13 @@
+<script lang="ts" module>
+  import { bitmap } from './pictures';
+  import { canvasStills } from './stills';
+
+  // a cover is drawn at the size its card shows it, as an <img> would keep the 600x900 file decoded
+  // until the window closes
+  const still = canvasStills(bitmap, 24, true);
+</script>
+
 <script lang="ts">
-  import { fileSrc } from './host';
   import { art } from './art.svelte';
   import Icon from './Icon.svelte';
   import Thumb from './Thumb.svelte';
@@ -21,7 +29,7 @@
 <button class="cover" onclick={onopen}>
   <span class="cover-art" use:watch>
     {#if cover}
-      <img src={fileSrc(cover)} alt="" draggable="false" />
+      <canvas use:still={cover}></canvas>
     {:else if near}
       {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
       <span class="cover-plain"><Icon app={game.app} icon={game.icon} size={40} /></span>
