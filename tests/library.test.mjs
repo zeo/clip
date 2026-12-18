@@ -692,6 +692,32 @@ test('Game phrases can match without formatting the recording time', () => {
   assert.deepEqual(choose([item], { ...names, search: 'goal racing' }), [item]);
 });
 
+test('Name search reuses its sorted shelf when a query widens, with stable numeric ties', () => {
+  const clips = [clip('Round 10'), clip('Round 2'), clip('Round 02'), clip('Round 7')];
+  const search = librarySearch(clips, 'all', 'name');
+  const full = search('');
+  assert.deepEqual(full, [clips[1], clips[2], clips[3], clips[0]]);
+  assert.deepEqual(search('Round 10'), [clips[0]]);
+  assert.deepEqual(search('Round 2'), [clips[1]]);
+  assert.equal(search(''), full);
+});
+
+test('The sorted shelf drops expired clips and restores them on clock rollback', (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const a = clip('Round 2', now), edge = clip('Round 10', now - 7 * 864e5);
+  const search = librarySearch([edge, a], 'week', 'name');
+  const full = search('');
+  assert.deepEqual(full, [a, edge]);
+  assert.deepEqual(search('Round 2'), [a]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(search('Round'), [a]);
+  assert.deepEqual(search(''), [a]);
+  assert.deepEqual(full, [a, edge]);
+  t.mock.timers.setTime(now);
+  assert.deepEqual(search(''), [a, edge]);
+});
+
 test('Narrowed search respects the moving week boundary, including clock rollback', (t) => {
   const now = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now });

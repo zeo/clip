@@ -397,25 +397,38 @@ export function librarySearch(clips: readonly Clip[], show: Query['show'], sort:
   let previous: Clip[] | undefined;
   let phrase = '';
   let cutoff = 0;
+  let orderedShelf: Clip[] | undefined;
+  let orderedSince = 0;
   return (search: string): Clip[] => {
     const words = search.trim().toLowerCase();
     const since = shelfStarts()[show];
     // Case edits and a trailing space don't change the visible list. Keep its identity
     // unless the date boundary moved, even if the normalized query is the same.
     if (previous && words === phrase && since === cutoff) return previous;
-    if (previous && since >= cutoff && words.includes(phrase)) {
+    const base = previous && since >= cutoff && words.includes(phrase)
+      ? previous
+      : since >= orderedSince ? orderedShelf : undefined;
+    if (base) {
       const match = words ? matcher(words) : undefined;
       // Typing often changes the query but leaves exactly the same rows.
       // Keep that array, so the grid needn't regroup for a no-op narrowing.
       let kept: Clip[] | undefined;
-      for (let i = 0; i < previous.length; i++) {
-        const clip = previous[i];
+      for (let i = 0; i < base.length; i++) {
+        const clip = base[i];
         if (clip.modified >= since && (!match || match(clip))) kept?.push(clip);
-        else kept ??= previous.slice(0, i);
+        else kept ??= base.slice(0, i);
       }
-      previous = kept ?? previous;
+      previous = kept ?? base;
     } else {
       previous = choose(clips, { show, sort, search }, since);
+    }
+    // Backspace and clear can reuse the original name order, including ties.
+    // Keep only an already-calculated unsearched order, not another index
+    // of formatted titles. Drop it on clock rollback or very large shelves.
+    if (since < orderedSince) orderedShelf = undefined;
+    if (!words && sort === 'name') {
+      orderedShelf = previous.length <= 16_384 ? previous : undefined;
+      orderedSince = since;
     }
     phrase = words;
     cutoff = since;
