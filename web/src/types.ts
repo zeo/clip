@@ -219,6 +219,7 @@ export function clock(seconds: number, hundredths = false): string {
 }
 
 const hour = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const formatHour = hour.format.bind(hour);
 const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 
 // Most automatically named clips in a busy session show the same minute.
@@ -229,10 +230,10 @@ const modernEnd = Date.UTC(2100, 0, 1);
 let lastMinute = -1;
 let lastTime = '';
 export function at(ms: number): string {
-  if (ms < modernStart || ms >= modernEnd) return hour.format(ms);
+  if (ms < modernStart || ms >= modernEnd) return formatHour(ms);
   const minute = Math.floor(ms / 60_000);
   if (minute === lastMinute) return lastTime;
-  const label = hour.format(ms);
+  const label = formatHour(ms);
   lastMinute = minute;
   lastTime = label;
   return label;
