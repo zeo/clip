@@ -49,6 +49,9 @@ public static class ClipWindow {
     }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
@@ -118,13 +121,13 @@ function Record-Idle([string]$Label, [string]$State) {
 
 # A left click at a point of the window's client area, in its CSS pixels at 100% scaling. winit
 # takes the pointer's place from the move, then the press and release.
-function Click-At([int]$X, [int]$Y) {
+function Click-At([int]$X, [int]$Y, [int]$SettleMs = 500) {
     $main = [ClipWindow]::Main($app.Id)
     $at = [IntPtr](($Y -shl 16) -bor $X)
     if (![ClipWindow]::PostMessage($main, 0x200, [UIntPtr]::Zero, $at) -or
         ![ClipWindow]::PostMessage($main, 0x201, [UIntPtr]::new([uint32]1), $at) -or
         ![ClipWindow]::PostMessage($main, 0x202, [UIntPtr]::Zero, $at)) { throw 'Click failed' }
-    Start-Sleep -Milliseconds 500
+    if ($SettleMs) { Start-Sleep -Milliseconds $SettleMs }
 }
 
 # A rough picture of the window in the log, 120x40 cells: space and . dark, + mid, # bright,
@@ -155,6 +158,103 @@ function Show-Screen {
         $graphics.Dispose()
         $bitmap.Dispose()
     }
+}
+
+# The fixture PNGs each have a different pair of colours along the middle.
+# Read at 20% and 80% of the viewer, not a thumbnail: the left point lies
+# over the sidebar on the shelf. Compare two pixels as the bilinear fit
+# and placement on the screen can change the exact edge between gradients.
+function Read-ViewerColors {
+    $main = [ClipWindow]::Main($app.Id)
+    $client = [ClipWindow+RECT]::new()
+    $origin = [ClipWindow+POINT]::new()
+    if (![ClipWindow]::GetClientRect($main, [ref]$client) -or
+        ![ClipWindow]::ClientToScreen($main, [ref]$origin)) { throw 'Cannot locate the viewer' }
+    # The fixture runs at 100%: 56px rail, 320px inspector, 38px bar and
+    # 40px toolbar. Its 16:9 image fits the width with room above and below.
+    $width = $client.Right - 56 - 320
+    if ($width -lt 400 -or $client.Bottom -lt 78 + ($width * 9 / 16)) {
+        throw 'The fixture viewport does not match the viewer probe'
+    }
+    $left = 56 + [int]($width / 5)
+    $right = 56 + [int](4 * $width / 5)
+    $y = [int](($client.Bottom + 78) / 2)
+    $row = [Drawing.Bitmap]::new($right - $left + 1, 1)
+    $graphics = [Drawing.Graphics]::FromImage($row)
+    try {
+        $graphics.CopyFromScreen($origin.X + $left, $origin.Y + $y, 0, 0, $row.Size)
+        $row.GetPixel(0, 0)
+        $row.GetPixel($row.Width - 1, 0)
+    } finally {
+        $graphics.Dispose()
+        $row.Dispose()
+    }
+}
+
+function Test-ColorPair([Drawing.Color[]]$Left, [Drawing.Color[]]$Right, [int]$Tolerance = 8) {
+    for ($i = 0; $i -lt 2; ++$i) {
+        if ([Math]::Abs([int]$Left[$i].R - [int]$Right[$i].R) -gt $Tolerance -or
+            [Math]::Abs([int]$Left[$i].G - [int]$Right[$i].G) -gt $Tolerance -or
+            [Math]::Abs([int]$Left[$i].B - [int]$Right[$i].B) -gt $Tolerance) { return $false }
+    }
+    return $true
+}
+
+function Measure-ShotViewer {
+    $fixtures = @(Get-ChildItem -LiteralPath $folder -Filter 'Shot *.png' -File | ForEach-Object {
+        $bitmap = [Drawing.Bitmap]::new($_.FullName)
+        try {
+            [pscustomobject]@{
+                name = $_.Name
+                colors = @($bitmap.GetPixel([int]($bitmap.Width / 5), [int]($bitmap.Height / 2)),
+                           $bitmap.GetPixel([int](4 * $bitmap.Width / 5), [int]($bitmap.Height / 2)))
+            }
+        } finally {
+            $bitmap.Dispose()
+        }
+    })
+    if ($fixtures.Count -ne 6) { throw 'Expected six generated screenshots' }
+    for ($i = 0; $i -lt $fixtures.Count; ++$i) {
+        for ($j = 0; $j -lt $i; ++$j) {
+            if (Test-ColorPair $fixtures[$i].colors $fixtures[$j].colors 16) {
+                throw 'Fixture gradients are not far enough apart for the viewer probe'
+            }
+        }
+    }
+
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    $app.Refresh()
+    $startCpu = $app.TotalProcessorTime.TotalMilliseconds
+    $time = [Diagnostics.Stopwatch]::StartNew()
+    # Open the first tile, then use the viewer's Right Arrow binding.
+    Click-At 480 230 0
+    for ($i = 0; $i -lt $fixtures.Count; ++$i) {
+        if ($i) {
+            $main = [ClipWindow]::Main($app.Id)
+            # WM_KEYDOWN/UP, VK_RIGHT, extended scan code 0x4d.
+            $right = [UIntPtr]::new([uint32]0x27)
+            if (![ClipWindow]::PostMessage($main, 0x100, $right, [IntPtr](0x014d0001)) -or
+                ![ClipWindow]::PostMessage($main, 0x101, $right, [IntPtr](0xc14d0001))) { throw 'Next screenshot key failed' }
+        }
+        Wait-For "distinct screenshot in the viewer ($($i + 1) of 6)" {
+            $pixels = @(Read-ViewerColors)
+            foreach ($fixture in $fixtures) {
+                if (!$seen.Contains($fixture.name) -and (Test-ColorPair $pixels $fixture.colors)) {
+                    [void]$seen.Add($fixture.name)
+                    return $true
+                }
+            }
+            return $false
+        } -PollMs 25
+    }
+    $elapsed = $time.ElapsedMilliseconds
+    $app.Refresh()
+    [pscustomobject]@{
+        phase = 'open-six-full-viewer-screenshots'
+        distinct = $seen.Count
+        clipCpuMs = [Math]::Round($app.TotalProcessorTime.TotalMilliseconds - $startCpu, 2)
+        wallMs = $elapsed
+    } | ConvertTo-Json -Compress
 }
 
 function Close-Clip {
@@ -326,6 +426,13 @@ try {
         }
         Show-Screen
         Record-Idle 'visible-with-shots' 'visible'
+        try {
+            Measure-ShotViewer
+        } catch {
+            Show-Screen
+            throw
+        }
+        Record-Idle 'visible-after-six-full-viewer-screenshots' 'visible'
         Close-Clip
         Record-Idle 'closed-after-shots' 'tray'
         return
