@@ -22,6 +22,45 @@ const names = { show: 'all', search: '', sort: 'name' };
 const clip = (name, modified = 1) => ({ kind: 'clip', name, modified, app: 'Game' });
 const reference = (clips) => [...clips].sort((a, b) => title(a).localeCompare(title(b), undefined, { numeric: true }));
 
+test('Saved time labels share a modern minute without caching historical offsets', async (t) => {
+  const Formatter = Intl.DateTimeFormat;
+  const expected = new Formatter(undefined, { hour: '2-digit', minute: '2-digit' });
+  let calls = 0;
+  class CountedFormatter extends Formatter {
+    get format() {
+      const format = super.format;
+      return (ms) => {
+        calls++;
+        return format(ms);
+      };
+    }
+  }
+  t.mock.method(Intl, 'DateTimeFormat', function (...args) { return new CountedFormatter(...args); });
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
+    }
+  });
+  try {
+    const { at, title } = await import('../web/src/types.ts?time-label-test');
+    const minute = Date.UTC(2026, 9, 25, 1);
+    const saved = [minute, minute + 59_999, minute + 1, minute + 60_000, minute + 119_999, minute + 60_001];
+    for (const modified of saved) {
+      assert.equal(title(clip('2026-10-25 01-00-00 Play 2', modified)), expected.format(modified) + ' Play 2');
+    }
+    assert.equal(calls, 2);
+    assert.equal(title(clip('Victory', minute)), 'Victory');
+    assert.equal(calls, 2);
+    for (const historical of [Date.UTC(1972, 0, 7, 0, 44), Date.UTC(2100, 0, 1)]) {
+      assert.equal(at(historical), expected.format(historical));
+      assert.equal(at(historical + 59_999), expected.format(historical + 59_999));
+    }
+    assert.equal(calls, 6);
+  } finally {
+    hook.deregister();
+  }
+});
+
 test('Home weekly totals count recordings, including other folders, without counting screenshots', () => {
   const row = (kind, modified, bytes, session, source = null) => ({ kind, modified, bytes, session, source });
   const image = row('image', 110, 128, 10);

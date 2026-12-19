@@ -221,8 +221,21 @@ export function clock(seconds: number, hundredths = false): string {
 const hour = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const date = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 
+// Most automatically named clips in a busy session show the same minute.
+// Keep one formatted label, not a string or cache entry per library row.
+// Legacy timestamps retain the exact formatter path for historical sub-minute offsets.
+const modernStart = Date.UTC(2000, 0, 1);
+const modernEnd = Date.UTC(2100, 0, 1);
+let lastMinute = -1;
+let lastTime = '';
 export function at(ms: number): string {
-  return hour.format(ms);
+  if (ms < modernStart || ms >= modernEnd) return hour.format(ms);
+  const minute = Math.floor(ms / 60_000);
+  if (minute === lastMinute) return lastTime;
+  const label = hour.format(ms);
+  lastMinute = minute;
+  lastTime = label;
+  return label;
 }
 
 export function day(ms: number): string {
