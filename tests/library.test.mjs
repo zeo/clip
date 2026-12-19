@@ -271,6 +271,53 @@ test('A thumbnail retired while reading bytes is not decoded; an active one stay
   assert.equal(decodes, 1);
 });
 
+test('Screenshot canvas skips an exact half-size copy and margin-only redecodes', async (t) => {
+  const timers = new Map(), sides = [];
+  let tick = 0, observe, decodes = 0, closes = 0;
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  function canvas() {
+    return { width: 0, height: 0, strokes: [], getContext() {
+      return { drawImage: (...args) => { this.strokes.push(args.slice(1)); } };
+    } };
+  }
+  replace('setTimeout', (cb) => { const id = ++tick; timers.set(id, cb); return id; });
+  replace('clearTimeout', (id) => timers.delete(id));
+  replace('devicePixelRatio', 1);
+  replace('document', { createElement: () => { const c = canvas(); sides.push(c); return c; } });
+  replace('ResizeObserver', class {
+    constructor(cb) { observe = cb; }
+    observe() {}
+    unobserve() {}
+  });
+  const action = canvasStills(async () => {
+    decodes++;
+    return { width: 2560, height: 1440, close() { closes++; } };
+  }, 0);
+  const c = canvas(), view = action(c, 'shot.png');
+  async function box(width, height) {
+    observe([{ target: c, contentRect: { width, height } }]);
+    for (const [id, cb] of timers) { timers.delete(id); cb(); }
+    await new Promise(setImmediate);
+  }
+  await box(1280, 780);
+  assert.deepEqual([c.width, c.height, decodes, closes, sides.length], [1280, 720, 1, 1, 0]);
+  assert.deepEqual(c.strokes, [[0, 0, 1280, 720]]);
+  await box(1280, 830);
+  assert.deepEqual([c.width, c.height, decodes, c.strokes.length], [1280, 720, 1, 1]);
+  await box(960, 720);
+  assert.deepEqual([c.width, c.height, decodes, closes], [960, 540, 2, 2]);
+  assert.ok(sides.every((c) => c.width === 0 && c.height === 0));
+  view.update('other.png');
+  await new Promise(setImmediate);
+  assert.equal(decodes, 3); // same dimensions, new screenshot
+  view.destroy();
+  assert.deepEqual([c.width, c.height, closes], [0, 0, 3]);
+});
+
 test('Card canvases reuse equal backing sizes, supersede stale draws and close displaced snapshots', async (t) => {
   const timers = new Map(), pending = [], guards = [], snaps = [], sources = [], observed = new Set();
   let tick = 0, observer;

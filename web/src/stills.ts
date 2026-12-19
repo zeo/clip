@@ -123,6 +123,12 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
   // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. The last
   // `keep` drawn are kept at that size, so a card shown again draws without decoding
   const drawn = new Map<string, ImageBitmap>();
+  const freshFit = keep === 0 && !fill; // the screenshot viewer keeps only its visible canvas
+
+  function fitted(width: number, height: number, naturalWidth: number, naturalHeight: number) {
+    const scale = Math.min(1, width / naturalWidth, height / naturalHeight);
+    return [Math.max(1, Math.round(naturalWidth * scale)), Math.max(1, Math.round(naturalHeight * scale))];
+  }
 
   function keepDrawn(key: string, copy: ImageBitmap) {
     const previous = drawn.get(key);
@@ -144,18 +150,25 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
   function drawSmaller(node: HTMLCanvasElement, picture: ImageBitmap, [x, y, w, h]: number[]) {
     let source: CanvasImageSource = picture;
     let [width, height] = [picture.width, picture.height];
-    halves ??= [document.createElement('canvas'), document.createElement('canvas')];
     const fits = () => (w * width) / picture.width >= node.width * 2 && (h * height) / picture.height >= node.height * 2;
     for (let i = 0; fits(); i++) {
-      const half = halves[i % 2];
       [width, height] = [Math.floor(width / 2), Math.floor(height / 2)];
+      // An exact half-size screenshot needs the same bilinear draw, but
+      // not a scratch canvas and an extra 1:1 copy of the finished pixels.
+      if (freshFit && width === node.width && height === node.height) {
+        node.getContext('2d')?.drawImage(source, 0, 0, width, height);
+        if (halves) for (const half of halves) half.width = half.height = 0;
+        return;
+      }
+      halves ??= [document.createElement('canvas'), document.createElement('canvas')];
+      const half = halves[i % 2];
       [half.width, half.height] = [width, height];
       half.getContext('2d')?.drawImage(source, 0, 0, width, height);
       source = half;
     }
     const [across, down] = [width / picture.width, height / picture.height];
     node.getContext('2d')?.drawImage(source, x * across, y * down, w * across, h * down, 0, 0, node.width, node.height);
-    for (const half of halves) half.width = half.height = 0;
+    if (halves) for (const half of halves) half.width = half.height = 0;
   }
 
   // the size each still's box is laid out at, from one observer, as reading it from a card would
@@ -167,6 +180,7 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     let box: DOMRectReadOnly | undefined;
     let turn = 0;
     let painted: string | undefined;
+    let shot: { path: string; width: number; height: number } | undefined;
     let later: ReturnType<typeof setTimeout> | undefined;
     async function draw() {
       if (!box?.width || !box.height) return;
@@ -178,6 +192,14 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
       const copy = drawn.get(key);
       if (copy) keepDrawn(key, copy);
       if (painted === key) return;
+      if (shot?.path === path) {
+        const [fitWidth, fitHeight] = fitted(width, height, shot.width, shot.height);
+        // Only the letterbox changed: the existing backing pixels are still exact.
+        if (fitWidth === node.width && fitHeight === node.height) {
+          painted = key;
+          return;
+        }
+      }
       if (copy) {
         node.width = copy.width;
         node.height = copy.height;
@@ -195,10 +217,9 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
           const [w, h] = [Math.min(picture.width, width / scale), Math.min(picture.height, height / scale)];
           drawSmaller(node, picture, [(picture.width - w) / 2, (picture.height - h) / 2, w, h]);
         } else {
-          const scale = Math.min(1, width / picture.width, height / picture.height);
-          node.width = Math.max(1, Math.round(picture.width * scale));
-          node.height = Math.max(1, Math.round(picture.height * scale));
+          [node.width, node.height] = fitted(width, height, picture.width, picture.height);
           drawSmaller(node, picture, [0, 0, picture.width, picture.height]);
+          if (freshFit) shot = { path, width: picture.width, height: picture.height };
         }
         painted = key;
       } finally {
