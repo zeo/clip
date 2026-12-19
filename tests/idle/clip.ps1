@@ -381,7 +381,17 @@ $info.FileName = (Resolve-Path "$PSScriptRoot/../../target/release/clip.exe").Pa
 $info.UseShellExecute = $false
 $info.Environment['CLIP_PROFILE'] = $id
 
+$stagePort = 0
+if ($Shots) {
+    # Ceri enables its loopback inspector only for this disposable profile.
+    $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $socket.Start()
+    try { $stagePort = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
+    $info.Arguments = "--remote-debugging-port=$stagePort"
+}
 $app = [Diagnostics.Process]::Start($info)
+# Open-Clip's secondary launch only wakes this same native instance.
+$info.Arguments = ''
 try {
     Wait-For 'seeded library and tray startup' {
         (Test-Path -LiteralPath (Join-Path $dir 'library.json')) -and
@@ -435,6 +445,20 @@ try {
         Record-Idle 'visible-after-six-full-viewer-screenshots' 'visible'
         Close-Clip
         Record-Idle 'closed-after-shots' 'tray'
+
+        # Keep the stage probe separate from the verified full-viewer run above.
+        # Reopen the disposable profile; its disk caches and process are warm.
+        Wait-For 'isolated fixture inspector' {
+            @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $stagePort -State Listen -ErrorAction SilentlyContinue |
+                Where-Object OwningProcess -eq $app.Id).Count -eq 1
+        }
+        Open-Clip
+        Click-At 28 120
+        Click-At 150 200
+        Click-At 480 230 0
+        node --disable-warning=ExperimentalWarning "$PSScriptRoot/screenshot-stages.mjs" $stagePort $folder
+        if ($LASTEXITCODE) { throw 'The separate screenshot stage probe failed' }
+        Close-Clip
         return
     }
     Record-Idle 'cold-tray' 'tray'
