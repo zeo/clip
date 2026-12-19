@@ -5,10 +5,12 @@
   // the hero is drawn at the size the banner shows it and goes with the page, as an <img> would
   // keep it decoded until the window closes
   const hero = canvasStills(bitmap, 0, true);
+  // the logo's box is the largest it may show at, and scale-down puts the drawing in it at the size
+  // an <img> would take from the file, which it would also keep decoded until the window closes
+  const logo = canvasStills(bitmap, 0);
 </script>
 
 <script lang="ts">
-  import { fileSrc } from './host';
   import { art } from './art.svelte';
   import Clips from './Clips.svelte';
   import Cover from './Cover.svelte';
@@ -49,12 +51,10 @@
       {:else}
         {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
       {/if}
-      {#if found?.logo}<img class="banner-logo" src={fileSrc(found.logo)} alt={game.app} draggable="false" />{/if}
+      {#if found?.logo}<canvas class="banner-logo" use:logo={found.logo}></canvas>{/if}
       <div class="banner-foot">
-        {#if !found?.logo}
-          <Icon app={game.app} icon={game.icon} size={52} />
-          <h1 class="banner-name">{game.app}</h1>
-        {/if}
+        {#if !found?.logo}<Icon app={game.app} icon={game.icon} size={52} />{/if}
+        <h1 class="banner-name" class:spoken={found?.logo}>{game.app}</h1>
         <p class="banner-facts mono">
           {game.clips.length} {game.clips.length === 1 ? 'clip' : 'clips'} in {sessions} {sessions === 1 ? 'session' : 'sessions'},
           {size(game.bytes)}, newest {day(newest.modified)} {at(newest.modified)}
