@@ -370,7 +370,7 @@ test('Screenshot canvas skips an exact half-size copy and margin-only redecodes'
   assert.deepEqual([c.width, c.height, closes], [0, 0, 3]);
 });
 
-test('Card canvases reuse equal backing sizes, supersede stale draws and close displaced snapshots', async (t) => {
+test('Card canvases reuse equal backing sizes, supersede stale draws and keep a copy only of drawings off show', async (t) => {
   const timers = new Map(), pending = [], guards = [], snaps = [], sources = [], observed = new Set();
   let tick = 0, observer;
   const replace = (key, value) => {
@@ -419,7 +419,7 @@ test('Card canvases reuse equal backing sizes, supersede stale draws and close d
   pending.shift()(); pending.shift()(); await done();
   assert.deepEqual([a.path, b.path, a.width, a.height], ['A', 'A', 200, 113]);
   assert.deepEqual(sources.map((i) => i.closed), [1, 1]);
-  assert.deepEqual(snaps.map((i) => i.closed), [1, 0]); // same key, different owned snapshots
+  assert.equal(snaps.length, 0); // a drawing on show is not copied
   for (const offset of [0.1, 0.2, 0.49]) resize(a, 200 + offset, 125 + offset);
   assert.equal(a.draws.length, 1);
   first.update('missing'); // now return to the already painted key before the decode resolves
@@ -430,14 +430,66 @@ test('Card canvases reuse equal backing sizes, supersede stale draws and close d
   assert.equal(sources.at(-1).closed, 1);
   resize(a, 201, 125); pending.shift()(); await done();
   assert.equal(a.width, 201); assert.equal(a.draws.length, 2);
-  resize(a, 200, 125);
-  assert.equal(a.width, 200); assert.equal(a.draws.length, 3); // still cached and open
+  assert.deepEqual(snaps.map((i) => [i.width, i.closed]), [[200, 0]]); // copied as it was drawn over
+  resize(a, 200, 125); await done();
+  assert.equal(a.width, 200); assert.equal(a.draws.length, 3);
+  assert.equal(pending.length, 0);
+  assert.deepEqual(snaps.map((i) => [i.width, i.closed]), [[200, 1], [201, 0]]); // taken back out, closed
   second.update('retired'); second.destroy();
   assert.equal(guards.at(-1)(), true);
   pending.shift()(); await done();
   assert.deepEqual([b.width, b.height, observed.has(b), sources.at(-1).closed], [0, 0, false, 1]);
+  assert.deepEqual(snaps.map((i) => [i.path, i.width, i.closed]).at(-1), ['A', 200, 0]);
   first.destroy();
   assert.equal(observed.size, 0);
+  assert.equal(snaps.length, 4);
+});
+
+test('Card drawings on show count toward the cached ones kept', async (t) => {
+  const snaps = [];
+  let observer, decodes = 0;
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  function canvas() {
+    return { width: 0, height: 0, getContext() {
+      return { drawImage: (src) => { assert.ok(!src.closed); this.path = src.path; } };
+    } };
+  }
+  replace('devicePixelRatio', 1);
+  replace('document', { createElement: canvas });
+  replace('ResizeObserver', class { constructor(cb) { observer = cb; } observe() {} unobserve() {} });
+  replace('createImageBitmap', async (c) => {
+    const b = { path: c.path, width: c.width, height: c.height, closed: false, close() { this.closed = true; } };
+    snaps.push(b);
+    return b;
+  });
+  const action = canvasStills(async (path) => {
+    decodes++;
+    return { path, width: 640, height: 360, close() {} };
+  }, 1);
+  async function card(path) {
+    const node = canvas(), view = action(node, path);
+    observer([{ target: node, contentRect: { width: 200, height: 125 } }]);
+    await new Promise(setImmediate);
+    return { node, view };
+  }
+  const x = await card('X'), y = await card('Y');
+  x.view.destroy();
+  assert.equal(snaps.length, 0); // Y on show fills the one kept
+  y.view.destroy();
+  await new Promise(setImmediate);
+  assert.deepEqual(snaps.map((i) => i.path), ['Y']);
+  const again = await card('Y');
+  assert.deepEqual([again.node.path, decodes, snaps[0].closed], ['Y', 2, true]);
+  const other = await card('X');
+  assert.deepEqual([other.node.path, decodes], ['X', 3]);
+  again.view.destroy(); // X still on show leaves no room for a copy of Y
+  other.view.destroy();
+  await new Promise(setImmediate);
+  assert.deepEqual(snaps.map((i) => i.path), ['Y', 'X']);
 });
 
 test('A filled canvas is the size of its box and crops the picture from its middle as cover does', async (t) => {

@@ -120,9 +120,12 @@ export function waitForVideo(video: HTMLVideoElement, event: 'loadeddata' | 'see
 // of it is drawn as large as fits
 export function canvasStills(bitmap: (path: string, cancelled: () => boolean) => Promise<ImageBitmap>, keep = 96, fill = false) {
   // a card's still is drawn into a canvas the size it shows at, whose pixels go with the card; an
-  // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. The last
-  // `keep` drawn are kept at that size, so a card shown again draws without decoding
+  // <img> would leave it decoded at 640 px, with its mip chain, until the window closes. A drawing
+  // is copied here once its card goes or draws over it and taken back out when a card shows it
+  // again, so a card shown again draws without decoding and no still is held twice. These and the
+  // drawings on show make up the last `keep`
   const drawn = new Map<string, ImageBitmap>();
+  let showing = 0;
   const freshFit = keep === 0 && !fill; // the screenshot viewer keeps only its visible canvas
 
   function fitted(width: number, height: number, naturalWidth: number, naturalHeight: number) {
@@ -130,16 +133,19 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     return [Math.max(1, Math.round(naturalWidth * scale)), Math.max(1, Math.round(naturalHeight * scale))];
   }
 
-  function keepDrawn(key: string, copy: ImageBitmap) {
-    const previous = drawn.get(key);
-    if (previous && previous !== copy) previous.close();
-    drawn.delete(key);
-    drawn.set(key, copy);
+  function trim() {
     for (const [old, gone] of drawn) {
-      if (drawn.size <= keep) break;
+      if (drawn.size + showing <= keep) break;
       drawn.delete(old);
       gone.close();
     }
+  }
+
+  function keepDrawn(key: string, copy: ImageBitmap) {
+    drawn.get(key)?.close();
+    drawn.delete(key);
+    drawn.set(key, copy);
+    trim();
   }
 
   // halved while still twice the size it's drawn at, then drawn from there bilinear, as the page
@@ -182,6 +188,23 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
     let painted: string | undefined;
     let shot: { path: string; width: number; height: number } | undefined;
     let later: ReturnType<typeof setTimeout> | undefined;
+
+    function show(key: string) {
+      if (!painted) showing++;
+      painted = key;
+      trim();
+    }
+
+    // a canvas's pixels are copied when createImageBitmap is called, so it can be emptied or drawn
+    // over straight after
+    function stash() {
+      if (!painted) return;
+      const key = painted;
+      painted = undefined;
+      showing--;
+      if (showing < keep && node.width && node.height) createImageBitmap(node).then((copy) => keepDrawn(key, copy));
+    }
+
     async function draw() {
       if (!box?.width || !box.height) return;
       const mine = ++turn;
@@ -189,28 +212,31 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
       const key = `${width}x${height} ${path}`;
       // ResizeObserver reports CSS pixels, but two distinct boxes can have the same backing pixels.
       // Still advance the turn: a pending draw at a different size must not replace this one.
-      const copy = drawn.get(key);
-      if (copy) keepDrawn(key, copy);
       if (painted === key) return;
       if (shot?.path === path) {
         const [fitWidth, fitHeight] = fitted(width, height, shot.width, shot.height);
         // Only the letterbox changed: the existing backing pixels are still exact.
         if (fitWidth === node.width && fitHeight === node.height) {
-          painted = key;
+          show(key);
           return;
         }
       }
+      const copy = drawn.get(key);
       if (copy) {
+        stash();
+        drawn.delete(key);
         node.width = copy.width;
         node.height = copy.height;
         node.getContext('2d')?.drawImage(copy, 0, 0);
-        painted = key;
+        copy.close();
+        show(key);
         return;
       }
       const picture = await bitmap(path, () => mine !== turn).catch(() => null);
       if (!picture) return;
       try {
         if (mine !== turn) return;
+        stash();
         if (fill) {
           const scale = Math.max(width / picture.width, height / picture.height);
           const [w, h] = [Math.min(picture.width, width / scale), Math.min(picture.height, height / scale)];
@@ -223,11 +249,10 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
           drawSmaller(node, picture, [0, 0, picture.width, picture.height]);
           if (freshFit) shot = { path, width: picture.width, height: picture.height };
         }
-        painted = key;
+        show(key);
       } finally {
         picture.close();
       }
-      if (keep) keepDrawn(key, await createImageBitmap(node));
     }
     boxes.set(node, (next) => {
       const drawing = box?.width && box.height;
@@ -251,6 +276,7 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
         clearTimeout(later);
         boxes.delete(node);
         resizes?.unobserve(node);
+        stash();
         node.width = node.height = 0;
       }
     };
