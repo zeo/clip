@@ -302,22 +302,26 @@
   }
 
   async function apply() {
-    if (!draft) return;
+    if (!draft || busy) return;
     draft.cap = Math.max(0, Math.floor(draft.cap || 0));
     draft.keepDays = Math.max(0, Math.floor(draft.keepDays || 0));
+    // Edits made while the command runs still belong to the next apply.
+    const submitted = $state.snapshot(draft);
+    const submittedKey = key;
+    const sgdb = submittedKey?.trim() ?? null;
+    const restarted = restarts;
     busy = true;
     error = '';
     try {
-      const sgdb = key?.trim() ?? null;
-      await invoke('apply', { settings: draft, sgdb });
-      say(restarts ? 'Settings applied, a new buffer started' : 'Settings applied');
-      if (sgdb !== null) draft.hasSgdbKey = sgdb !== '';
-      key = null;
-      saved = JSON.stringify(draft);
+      await invoke('apply', { settings: submitted, sgdb });
+      if (sgdb !== null) submitted.hasSgdbKey = draft.hasSgdbKey = sgdb !== '';
+      if (key === submittedKey) key = null;
+      saved = JSON.stringify(submitted);
+      say(restarted ? 'Settings applied, a new buffer started' : 'Settings applied');
       onapplied();
-      // the apply bar and its focused button go, so focus lands on the page instead of the body
+      // Only move focus when the apply bar actually went away.
       await tick();
-      body?.querySelector<HTMLElement>('.page-head h1')?.focus();
+      if (!changed) body?.querySelector<HTMLElement>('.page-head h1')?.focus();
     } catch (e) {
       error = String(e);
     } finally {
