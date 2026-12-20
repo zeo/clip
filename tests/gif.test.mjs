@@ -185,6 +185,25 @@ test('GIF keeps tied palette splits stable across all 32,768 colors', async () =
   assert.equal(createHash('sha256').update(data).digest('hex'), '8d85dce344ccf5ec53e6426e82ebde2c7bce0efbe3b03a8b321bfdadbf059bd1');
 });
 
+test('GIF keeps weighted palette splits and channel averages exact', async () => {
+  const width = 193, height = 87;
+  const pixels = (frame) => {
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let p = 0; p < width * height; p++) {
+      const t = (p * 317 + frame * 419) & 32767;
+      const dominant = p % 7 < 3;
+      rgba[4 * p] = dominant ? 51 : ((t >> 10) << 3) + 4;
+      rgba[4 * p + 1] = dominant ? 136 : (((t >> 5) & 31) << 3) + 4;
+      rgba[4 * p + 2] = dominant ? 221 : ((t & 31) << 3) + 4;
+      rgba[4 * p + 3] = 255;
+    }
+    return rgba;
+  };
+  const { data, progress } = await encodeGif(0, 5 / 15, { width, height, pixels });
+  assert.equal(progress, 100);
+  assert.equal(createHash('sha256').update(data).digest('hex'), '62fcc9d3ec1c62405ce7cc04b4f579e5143c9f5c44f3844739f32742c2e79010');
+});
+
 test('GIF holds a large first frame across output growth and a multi-byte delay', async () => {
   const width = 320;
   const height = 240;

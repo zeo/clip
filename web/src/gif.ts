@@ -345,18 +345,25 @@ function median(counts: Uint32Array, size: number) {
   // A box's channel and score don't change until it splits. Compute them just once.
   const boxFor = (start: number, end: number) => {
     let weight = 0;
-    for (let i = start; i < end; i++) weight += counts[keys[i]];
-    let best = { c: 0, range: -1 };
-    for (let c = 0; c < 3; c++) {
-      let [lo, hi] = [31, 0];
-      for (let i = start; i < end; i++) {
-        const v = channel(keys[i], c);
-        if (v < lo) lo = v;
-        if (v > hi) hi = v;
-      }
-      if (hi - lo > best.range) best = { c, range: hi - lo };
+    let lowR = 31, lowG = 31, lowB = 31;
+    let highR = 0, highG = 0, highB = 0;
+    for (let i = start; i < end; i++) {
+      const key = keys[i];
+      weight += counts[key];
+      const r = key >> 10, g = (key >> 5) & 31, b = key & 31;
+      if (r < lowR) lowR = r;
+      if (r > highR) highR = r;
+      if (g < lowG) lowG = g;
+      if (g > highG) highG = g;
+      if (b < lowB) lowB = b;
+      if (b > highB) highB = b;
     }
-    return { start, end, weight, c: best.c, score: end - start > 1 ? weight * (best.range + 1) : 0 };
+    // Visit channels in the original order, so equal ranges split on the
+    // same channel and put the same colors on either side of the median.
+    let c = 0, range = highR - lowR;
+    if (highG - lowG > range) { c = 1; range = highG - lowG; }
+    if (highB - lowB > range) { c = 2; range = highB - lowB; }
+    return { start, end, weight, c, score: end - start > 1 ? weight * (range + 1) : 0 };
   };
   const boxes = [boxFor(0, length)];
   const offsets = new Uint16Array(33);
@@ -384,12 +391,15 @@ function median(counts: Uint32Array, size: number) {
   }
   const palette: number[] = [];
   for (const box of boxes) {
-    const sum = [0, 0, 0];
+    let r = 0, g = 0, b = 0;
     for (let i = box.start; i < box.end; i++) {
-      const key = keys[i];
-      for (let c = 0; c < 3; c++) sum[c] += ((channel(key, c) << 3) + 4) * counts[key];
+      const key = keys[i], weight = counts[key];
+      r += (((key >> 10) << 3) + 4) * weight;
+      g += ((((key >> 5) & 31) << 3) + 4) * weight;
+      b += (((key & 31) << 3) + 4) * weight;
     }
-    palette.push(...sum.map((v) => Math.round(v / (box.weight || 1))));
+    const weight = box.weight || 1;
+    palette.push(Math.round(r / weight), Math.round(g / weight), Math.round(b / weight));
   }
   if (!palette.length) palette.push(0, 0, 0);
   return palette;
