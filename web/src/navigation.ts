@@ -25,6 +25,12 @@ export function libraryRows<T extends { session: number }>(listed: T[], grouped:
   return { sessions, clips };
 }
 
+// Reattach a hovered path after its rows change. Pointer moves already
+// know their rendered section and never need this lookup.
+export function previewSession<T extends { path: string }>(sessions: readonly (readonly T[])[], path: string): number {
+  return sessions.findIndex((session) => session.some((clip) => clip.path === path));
+}
+
 // Follow the rows as drawn, including across sessions with shorter last rows.
 export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, dir: 1 | -1, far = 0, index = -1): HTMLElement {
   const ordered = index >= 0 && cards[index] === from;

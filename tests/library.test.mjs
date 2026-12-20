@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { libraryRows, pickRange, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
+import { libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
 import { changeMix, preparePlayers, seekPreview } from '../web/src/players.ts';
@@ -69,6 +69,19 @@ test('Home weekly totals count recordings, including other folders, without coun
   assert.deepEqual(recentSummary([old, image], 100), { hasClips: true, count: 0, bytes: 0, sessions: 0 });
   const rows = [old, row('clip', 100, 25, 2), image, row('clip', 104, 35, 3, 'Other'), row('clip', 102, 80, 2)];
   assert.deepEqual(recentSummary(rows, 100), { hasClips: true, count: 3, bytes: 140, sessions: 2 });
+});
+
+test('A hovered clip follows its session after a filter, reorder or grouping change', () => {
+  const a = { path: 'a', session: 31 };
+  const b = { path: 'b', session: 42 };
+  const c = { path: 'c', session: 42 };
+  const get = (clips, grouped) => previewSession(libraryRows(clips, grouped).sessions, b.path);
+  assert.equal(get([a, b, c], true), 1);
+  assert.equal(get([c, a, b], true), 0);
+  assert.equal(get([b, a, c], false), 0);
+  assert.equal(get([a, c], true), -1);
+  assert.equal(get([], true), -1);
+  assert.equal(get([a, c, { ...b, session: 67 }], true), 2);
 });
 
 test('Library session rows keep displayed order for ranges and editor siblings', () => {

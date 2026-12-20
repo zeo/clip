@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { libraryRows, rangePicker, verticalCard, verticalGridCard } from './navigation';
+  import { libraryRows, previewSession, rangePicker, verticalCard, verticalGridCard } from './navigation';
   import { watchStill } from './stills';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, discard, reduced, say, star, view } from './view.svelte';
@@ -13,7 +14,7 @@
     showApp = true,
     grouped = true
   }: { clips: Clip[]; onopen: (clip: Clip, list: Clip[]) => void; showApp?: boolean; grouped?: boolean } = $props();
-  let hovered = $state<string | null>(null);
+  let hovered = $state.raw<{ path: string; owner: string | null } | null>(null);
   let box = $state<HTMLElement>();
   const uid = $props.id();
   // the one clip in the tab order, the first until another takes focus
@@ -57,11 +58,23 @@
     };
   }
 
-  // Only cards in the previous and current sessions need to react to
-  // a pointer move. Look up by path so regrouping keeps the same preview.
-  function hoveredIn(session: Clip[], path: string | null) {
-    return sessions.length === 1 || (path !== null && session.some((clip) => clip.path === path)) ? path : null;
+  // A hover already knows which section owns it. Avoid looking through
+  // every session's clips on each pointer transition.
+  function hover(path: string, owner: string | null) {
+    if (hovered?.path !== path || hovered.owner !== owner) hovered = { path, owner };
   }
+
+  // A library refresh, sort or filter can move the hovered path to a
+  // different section. Rebind once per new row layout, not on hover.
+  $effect.pre(() => {
+    const current = sessions;
+    const groups = grouped;
+    untrack(() => {
+      if (!hovered) return;
+      const at = previewSession(current, hovered.path);
+      hover(hovered.path, at < 0 ? null : groups ? `${uid}-${at}` : '');
+    });
+  });
 
   const when = (clip: Clip) => `${day(clip.modified)} ${at(clip.modified)}`;
   function sessionTime(session: Clip[]) {
@@ -172,14 +185,15 @@
   }
 
   function over(e: PointerEvent) {
-    const path = cardOf(e)?.dataset.path;
-    if (path) hovered = path;
+    const card = cardOf(e);
+    const path = card?.dataset.path;
+    if (path && path !== hovered?.path) hover(path, card?.closest('.session')?.getAttribute('aria-labelledby') ?? '');
   }
 
   function out(e: PointerEvent) {
     const card = cardOf(e);
     // a move between the parts of one card stays over it
-    if (card && hovered === card.dataset.path && !(e.relatedTarget instanceof Node && card.contains(e.relatedTarget))) hovered = null;
+    if (card && hovered?.path === card.dataset.path && !(e.relatedTarget instanceof Node && card.contains(e.relatedTarget))) hovered = null;
   }
 
   function drag(e: DragEvent) {
@@ -309,8 +323,9 @@
 >
   {#each sessions as session, n (session[0].path)}
     {@const tab = !grouped || stop?.session === session[0].session ? stop?.path : undefined}
-    {@const preview = hoveredIn(session, hovered)}
-    <section class="session" role={grouped ? 'group' : 'presentation'} aria-labelledby={grouped ? `${uid}-${n}` : undefined}>
+    {@const label = grouped ? `${uid}-${n}` : ''}
+    {@const preview = hovered?.owner === label ? hovered.path : null}
+    <section class="session" role={grouped ? 'group' : 'presentation'} aria-labelledby={label || undefined}>
       {#if grouped}
         <div class="session-head" id="{uid}-{n}">
           {#if showApp}<span>{session[0].app}</span>{/if}
@@ -332,8 +347,8 @@
                   style:left="{((start(clip) - from) / whole) * 100}%"
                   style:width="{((clip.seconds * 1000) / whole) * 100}%"
                   title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
-                  onpointerenter={() => (hovered = clip.path)}
-                  onpointerleave={() => hovered === clip.path && (hovered = null)}
+                  onpointerenter={() => hover(clip.path, label)}
+                  onpointerleave={() => hovered?.path === clip.path && (hovered = null)}
                   onclick={() => onopen(clip, clips)}
                 >
                   {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
