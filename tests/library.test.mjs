@@ -3,7 +3,7 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { followEditorMove, libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
-import { libraryRefresh } from '../web/src/refresh.ts';
+import { libraryRefresh, refreshReader } from '../web/src/refresh.ts';
 import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from '../web/src/players.ts';
 import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill } from '../web/src/stills.ts';
 
@@ -1255,4 +1255,55 @@ test('A failed library scan does not block the next refresh', async () => {
   await assert.rejects(refresh(), /offline/);
   await refresh();
   assert.equal(calls, 2);
+});
+
+test('A successful clip scan is visible while settings are pending and after they fail', async () => {
+  const prefs = Promise.withResolvers();
+  let snapshot = ['old.mp4'];
+  let settings = { folder: 'last known' };
+  const notices = [];
+  const readSettings = refreshReader(() => prefs.promise, (value) => { settings = value; }, (e) => notices.push(['settings', e]));
+  const readClips = refreshReader(async () => ['saved.mp4'], (items) => { snapshot = items; }, (e) => notices.push(['clips', e]));
+
+  const refreshingSettings = readSettings();
+  await readClips();
+  assert.deepEqual(snapshot, ['saved.mp4']);
+  assert.deepEqual(notices, []);
+  prefs.reject('temporarily unavailable');
+  await refreshingSettings;
+  assert.deepEqual(snapshot, ['saved.mp4']);
+  assert.deepEqual(settings, { folder: 'last known' });
+  assert.deepEqual(notices, [['settings', 'temporarily unavailable']]);
+});
+
+test('A stale settings response and a failed clip scan leave the last good library intact', async () => {
+  let snapshot = ['last good.mp4'];
+  const pending = [], folders = [], notices = [];
+  const readSettings = refreshReader(
+    () => {
+      const read = Promise.withResolvers();
+      pending.push(read);
+      return read.promise;
+    },
+    (prefs) => folders.push(prefs.folder),
+    (e) => notices.push(['settings', e])
+  );
+  const readClips = refreshReader(
+    async () => { throw 'no disk'; },
+    (items) => { snapshot = items; },
+    (e) => notices.push(['clips', e])
+  );
+
+  const first = readSettings();
+  await Promise.resolve();
+  const next = readSettings();
+  await readClips();
+  pending[0].resolve({ folder: 'stale' });
+  await new Promise(setImmediate);
+  assert.deepEqual(folders, []);
+  pending[1].resolve({ folder: 'current' });
+  await Promise.all([first, next]);
+  assert.deepEqual(folders, ['current']);
+  assert.deepEqual(snapshot, ['last good.mp4']);
+  assert.deepEqual(notices, [['clips', 'no disk']]);
 });

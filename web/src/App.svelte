@@ -8,7 +8,7 @@
   import Home from './Home.svelte';
   import { bitmap } from './pictures';
   import { followEditorMove, type EditorVisit } from './navigation';
-  import { libraryRefresh } from './refresh';
+  import { refreshReader } from './refresh';
   import Icon from './Icon.svelte';
   import { canvasStills } from './stills';
   import { chord, does, games, GB, length, librarySearch, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
@@ -55,8 +55,9 @@
   // Refresh replaces the full snapshot. Pending stars and removals live in
   // separate reactive collections, so individual clip fields need no proxies.
   let found = $state.raw<readonly Clip[]>([]);
-  // an empty library only says so once the clips have been read
+  // An empty library only says so once a clip listing has succeeded.
   let loaded = $state(false);
+  let libraryError = $state('');
   const clips = $derived(withEdits(found, gone, stars));
   let disk = $state<Disk | null>(null);
   let mics = $state<Mic[]>([]);
@@ -143,30 +144,39 @@
     appWindow.setZoom(view.zoom / 100);
   });
 
-  const refresh = libraryRefresh(async (current) => {
-    try {
-      // Even if settings failed, wait for the full library scan before retrying.
-      const [prefs, items] = await Promise.allSettled([invoke<Settings>('settings'), invoke<Clip[]>('clips')]);
-      if (!current()) return;
-      if (prefs.status === 'rejected') throw prefs.reason;
-      if (items.status === 'rejected') throw items.reason;
-      settings = prefs.value;
-      found = items.value;
-    } catch (e) {
-      if (current()) say(`Can't read the clips: ${e}`, true);
-      return;
-    } finally {
-      if (current()) loaded = true;
+  const refreshClips = refreshReader(
+    () => invoke<Clip[]>('clips'),
+    (items) => {
+      found = items;
+      loaded = true;
+      libraryError = '';
+      reconcile(found, gone, stars);
+    },
+    (e) => {
+      libraryError = `Can't read the clip list: ${e}`;
+      say(libraryError, true);
     }
-    reconcile(found, gone, stars);
-    invoke<Disk>('disk', { folder: settings.folder }).then(
-      (d) => { if (current()) disk = d; },
-      () => { if (current()) disk = null; }
-    );
-  });
+  );
+
+  const refreshSettings = refreshReader(
+    () => invoke<Settings>('settings'),
+    (prefs, current) => {
+      if (prefs.folder !== settings?.folder) disk = null;
+      settings = prefs;
+      invoke<Disk>('disk', { folder: prefs.folder }).then(
+        (d) => { if (current()) disk = d; },
+        () => { if (current()) disk = null; }
+      );
+    },
+    (e) => say(`Can't refresh settings: ${e}`, true)
+  );
+
+  async function refresh() {
+    await Promise.all([refreshClips(), refreshSettings()]);
+  }
 
   function moved(visit: EditorVisit, to: string) {
-    return followEditorMove(visit, refresh, () => editor, () => {
+    return followEditorMove(visit, refreshClips, () => editor, () => {
       siblings = siblings.map((path) => (path === visit.path ? to : path));
       editor = { path: to };
     });
@@ -557,7 +567,9 @@
           <input class="field search" type="search" placeholder="Search" aria-label="Search clips and games" bind:value={query.search} />
         </div>
         {#if !loaded}
-          <div class="view"></div>
+          <div class="view">
+            {#if libraryError}<p class="empty" role="status">{libraryError}</p>{/if}
+          </div>
         {:else if area === 'home'}
           <Home {clips} {shown} {status} grouped={view.sort === 'newest'} buffer={settings?.buffer ?? 30} onopen={open} onkeys={() => settle('hotkeys')} />
         {:else if game || shelf === 'games'}

@@ -23,3 +23,22 @@ export function libraryRefresh(scan: (current: () => boolean) => Promise<void>) 
     return (active ??= Promise.resolve().then(drain));
   };
 }
+
+// Each resource commits or reports only its own latest response. A slow or
+// failed read should not hold another resource's successful snapshot back.
+export function refreshReader<T>(
+  read: () => Promise<T>,
+  show: (value: T, current: () => boolean) => void,
+  fail: (reason: unknown) => void
+) {
+  return libraryRefresh(async (current) => {
+    let value: T;
+    try {
+      value = await read();
+    } catch (reason) {
+      if (current()) fail(reason);
+      return;
+    }
+    if (current()) show(value, current);
+  });
+}
