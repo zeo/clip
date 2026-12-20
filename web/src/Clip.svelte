@@ -3,7 +3,7 @@
   import { appWindow, fileSrc, invoke, listen } from './host';
   import { CANCELLED, LONGEST, cancelGif, gif, type GifTask } from './gif';
   import Icon from './Icon.svelte';
-  import { encode } from './pictures';
+  import { encode, saveCapturedImage } from './pictures';
   import type { EditorVisit } from './navigation';
   import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from './players';
   import { unloadVideo } from './stills';
@@ -370,69 +370,83 @@
   }
 
   async function act<T>(label: string, work: () => Promise<T>): Promise<T | undefined> {
-    busy = label;
-    error = '';
+    if (!closed) {
+      busy = label;
+      error = '';
+    }
     try {
       return await work();
     } catch (e) {
-      error = String(e);
+      const message = String(e);
+      if (message === CANCELLED) say('Export cancelled');
+      else if (closed) say(message, true);
+      else error = message;
     } finally {
-      busy = '';
+      if (!closed) busy = '';
     }
   }
 
   const named = (path: string) => path.split(/[\\/]/).pop();
+  const writeImage = (image: Uint8Array, headers: Record<string, string>) => invoke<string>('save_frame', image, { headers });
 
   async function exportCut() {
-    const path = clip.path;
+    if (closed || busy || progress !== null) return;
+    const path = owner.visit.path;
+    const name = title(clip);
     const before = $state.snapshot(clip.marks);
+    const length = kept;
     const replacing = replace && !animated;
+    const copyAfter = fit > 0 && view.copyAfter;
+    const cut = animated ? { start, end, middle: portrait ? middle : null, fit } : null;
+    const src = source;
+    const args = { path, ranges: parts, tracks: chosen, mix: mix && chosen.length > 1, fit: fit || null, portrait: portrait ? middle : null, replace };
+    const report = (percent: number) => { if (!closed) progress = percent; };
     progress = 0;
-    const heard = animated ? () => {} : await listen<number>('export-progress', (e) => (progress = e.payload));
     const out = await act('export', async () => {
-      if (!animated) {
-        const args = { path, ranges: parts, tracks: chosen, mix: mix && chosen.length > 1, fit: fit || null, portrait: portrait ? middle : null, replace };
-        return invoke<string>('export', args);
+      if (cut) {
+        const task = (gifTask = { cancelled: false });
+        return saveCapturedImage(path, cut.start, () => gif(src, cut, report, task), writeImage);
       }
-      const cut = { start, end, middle: portrait ? middle : null, fit };
-      gifTask = { cancelled: false };
-      const bytes = await gif(source, cut, (pct) => (progress = pct), gifTask);
-      return invoke<string>('save_frame', bytes, { headers: { clip: encodeURIComponent(path), at: String(start) } });
-    }).finally(() => (heard(), (progress = null)));
-    if (error === CANCELLED) {
-      error = '';
-      say('Export cancelled');
-    }
+      const heard = await listen<number>('export-progress', (e) => report(e.payload));
+      try {
+        return await invoke<string>('export', args);
+      } finally {
+        heard();
+      }
+    }).finally(() => { if (!closed) progress = null; });
     if (!out) return;
-    if (owner.rewind && !animated) {
+    if (owner.rewind && !cut) {
       say(`Saved ${named(out)}`);
       discard([path], 'the rest of the buffer');
       return onmoved(owner.visit, out);
     }
     const copied =
-      fit > 0 &&
-      view.copyAfter &&
+      copyAfter &&
       (await invoke('copy_files', { paths: [out] }).then(
         () => true,
         (e) => (say(String(e), true), false)
       ));
     const pasted = copied ? ', copied to paste' : '';
     if (!replacing) return say(`Saved ${named(out)}${pasted}`);
-    [start, end] = [0, kept];
-    others = [];
-    version++;
-    load();
+    if (!closed) {
+      [start, end] = [0, length];
+      others = [];
+      version++;
+      load();
+    }
     // the original waits beside the clip until the undo runs out, a second replace recycles the first's
     clearTimeout(dropping);
     dropping = setTimeout(() => invoke('drop_original', { path }).catch((e) => say(String(e), true)), 8000);
-    say(`Replaced ${title(clip)} with the cut${pasted}`, false, async () => {
+    say(`Replaced ${name} with the cut${pasted}`, false, async () => {
       clearTimeout(dropping);
       try {
         await invoke('restore_original', { path });
         await invoke('set_marks', { path, at: before });
-        version++;
-        load();
-        say(`Put back ${title(clip)}`);
+        if (!closed) {
+          version++;
+          load();
+        }
+        say(`Put back ${name}`);
       } catch (e) {
         say(String(e), true);
       }
@@ -454,18 +468,20 @@
   }
 
   async function still() {
-    if (!video?.videoWidth) return;
-    video.pause();
+    const media = video;
+    if (closed || busy || !media?.videoWidth) return;
+    media.pause();
+    const path = owner.visit.path;
+    const at = media.currentTime;
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d')?.drawImage(video, 0, 0);
-    const out = await act('frame', async () => {
+    canvas.width = media.videoWidth;
+    canvas.height = media.videoHeight;
+    canvas.getContext('2d')?.drawImage(media, 0, 0);
+    const out = await act('frame', () => saveCapturedImage(path, at, async () => {
       const png = await encode(canvas, 'image/png');
       if (!png) throw new Error("couldn't draw the frame");
-      const headers = { clip: encodeURIComponent(clip.path), at: String(now) };
-      return invoke<string>('save_frame', new Uint8Array(await png.arrayBuffer()), { headers });
-    });
+      return new Uint8Array(await png.arrayBuffer());
+    }, writeImage));
     if (out) say(`Saved ${named(out)}`);
   }
 

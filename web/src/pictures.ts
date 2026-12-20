@@ -25,3 +25,14 @@ export async function encode(canvas: HTMLCanvasElement, type: string, quality?: 
     canvas.width = canvas.height = 0;
   }
 }
+
+// The source and time belong to the pixels, not to the editor that still happens to be open.
+export async function saveCapturedImage<T>(
+  path: string,
+  at: number,
+  encode: () => Promise<Uint8Array>,
+  save: (image: Uint8Array, headers: { clip: string; at: string }) => Promise<T>
+): Promise<T> {
+  const headers = { clip: encodeURIComponent(path), at: String(at) };
+  return save(await encode(), headers);
+}

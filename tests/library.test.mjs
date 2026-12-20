@@ -15,7 +15,7 @@ const hooks = registerHooks({
   }
 });
 const { afterRemoval, choose, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
-const { bitmap } = await import('../web/src/pictures.ts');
+const { bitmap, saveCapturedImage } = await import('../web/src/pictures.ts');
 hooks.deregister();
 
 const names = { show: 'all', search: '', sort: 'name' };
@@ -150,6 +150,37 @@ test('Rename follows its original editor after the library read, unless navigati
     assert.deepEqual(state.siblings, ['before.mp4', leaveDuringRefresh ? 'rewind.mp4' : 'renamed.mp4', 'after.mp4']);
     assert.deepEqual(state.library, ['renamed.mp4']);
   }
+});
+
+test('Pending still and GIF encodes keep their source and time after seeking or leaving', async () => {
+  const path = 'C:\\Clips\\Old & bright.mp4';
+  const picture = { path, at: 3.25 };
+  const editor = { path, start: 1.5 };
+  const png = Promise.withResolvers();
+  const gif = Promise.withResolvers();
+  const writes = [];
+  const save = async (bytes, headers) => {
+    writes.push({ bytes, headers });
+    return `saved-${bytes[0]}`;
+  };
+
+  const still = saveCapturedImage(picture.path, picture.at, () => png.promise, save);
+  const animation = saveCapturedImage(editor.path, editor.start, () => gif.promise, save);
+  Object.assign(picture, { path: 'a different clip.mp4', at: 18 });
+  Object.assign(editor, { path: '', start: 9 });
+  assert.deepEqual(writes, []);
+
+  const pngBytes = Uint8Array.of(137);
+  const gifBytes = Uint8Array.of(71);
+  gif.resolve(gifBytes);
+  assert.equal(await animation, 'saved-71');
+  png.resolve(pngBytes);
+  assert.equal(await still, 'saved-137');
+  const clip = encodeURIComponent(path);
+  assert.deepEqual(writes, [
+    { bytes: gifBytes, headers: { clip, at: '1.5' } },
+    { bytes: pngBytes, headers: { clip, at: '3.25' } }
+  ]);
 });
 
 test("Recording storage counts only owned clips, but includes owned images in the meter", () => {
