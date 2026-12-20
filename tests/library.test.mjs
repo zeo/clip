@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { followEditorMove, libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
+import { editorNeighbors, followEditorMove, libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh, refreshReader } from '../web/src/refresh.ts';
 import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from '../web/src/players.ts';
@@ -172,6 +172,21 @@ test('Rename follows its original editor after the library read, unless navigati
     assert.deepEqual(state.siblings, ['before.mp4', leaveDuringRefresh ? 'rewind.mp4' : 'renamed.mp4', 'after.mp4']);
     assert.deepEqual(state.library, ['renamed.mp4']);
   }
+});
+
+test('Editor navigation skips missing neighbors without following a refreshed shelf’s order', () => {
+  const [a, b, c, d, e, f, incoming] = ['a', 'b', 'c', 'd', 'e', 'f', 'new'].map((path) => ({ path }));
+  const original = [a, b, c, d, e, f];
+  const siblings = original.map((item) => item.path);
+  assert.deepEqual(editorNeighbors(siblings, c.path, original), { prev: b, next: d });
+
+  const refreshed = [f, incoming, c, a];
+  assert.deepEqual(editorNeighbors(siblings, c.path, refreshed), { prev: a, next: f });
+  assert.deepEqual(editorNeighbors(siblings, f.path, refreshed), { prev: c, next: undefined });
+  assert.deepEqual(editorNeighbors(siblings, a.path, refreshed), { prev: undefined, next: c });
+  assert.deepEqual(editorNeighbors(siblings, c.path, [incoming, c]), { prev: undefined, next: undefined });
+  assert.deepEqual(editorNeighbors(siblings, incoming.path, refreshed), {});
+  assert.deepEqual(editorNeighbors(siblings, null, refreshed), {});
 });
 
 test('Pending still and GIF encodes keep their source and time after seeking or leaving', async () => {

@@ -7,7 +7,7 @@
   import Games from './Games.svelte';
   import Home from './Home.svelte';
   import { bitmap } from './pictures';
-  import { followEditorMove, type EditorVisit } from './navigation';
+  import { editorNeighbors, followEditorMove, type EditorVisit } from './navigation';
   import { refreshReader } from './refresh';
   import Icon from './Icon.svelte';
   import { canvasStills } from './stills';
@@ -74,14 +74,7 @@
   const current = $derived(clips.find((clip) => clip.path === opened));
   // the list the clip was opened from, for stepping to the clip before or after it
   let siblings = $state.raw<readonly string[]>([]);
-  const step = $derived.by(() => {
-    const at = siblings.indexOf(opened ?? '');
-    const near = (n: number) => {
-      const path = at < 0 ? undefined : siblings[at + n];
-      return path === undefined ? undefined : clips.find((clip) => clip.path === path);
-    };
-    return { prev: near(-1), next: near(1) };
-  });
+  const step = $derived(editorNeighbors(siblings, opened, clips));
   function open(clip: Clip, list?: Clip[]) {
     if (list) siblings = list.map((c) => c.path);
     editor = { path: clip.path };

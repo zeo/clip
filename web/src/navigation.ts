@@ -12,6 +12,33 @@ export async function followEditorMove(
   if (current() === visit) follow();
 }
 
+// Keep the order from the opened shelf, but step past any files that
+// disappeared while the editor was open. Newly listed files are not siblings.
+export function editorNeighbors<T extends { path: string }>(siblings: readonly string[], opened: string | null, clips: readonly T[]): { prev?: T; next?: T } {
+  const at = opened === null ? -1 : siblings.indexOf(opened);
+  if (at < 0) return {};
+  let byPath: Map<string, T> | undefined;
+  const inRange = (i: number) => i >= 0 && i < siblings.length;
+  function near(dir: -1 | 1) {
+    let i = at + dir;
+    if (!inRange(i)) return;
+    if (!byPath) {
+      const adjacent = clips.find((clip) => clip.path === siblings[i]);
+      if (adjacent) return adjacent;
+      i += dir;
+      if (!inRange(i)) return;
+      // Index the snapshot only on a gap, avoiding repeated scans for a run of missing paths.
+      byPath = new Map();
+      for (const clip of clips) byPath.set(clip.path, clip);
+    }
+    for (; inRange(i); i += dir) {
+      const candidate = byPath.get(siblings[i]);
+      if (candidate) return candidate;
+    }
+  }
+  return { prev: near(-1), next: near(1) };
+}
+
 // Keep keyboard ranges and editor siblings in display order. A normal newest-first
 // snapshot already has each session together, and ungrouped shelves use list order
 // directly. Only interleaved sessions need a second array of clip references.
