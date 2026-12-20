@@ -10,10 +10,11 @@
     first,
     used,
     count,
+    storageFolder,
     status,
     page = $bindable(),
     onapplied
-  }: { first: boolean; used: number; count: number; status: Status; page: string; onapplied: () => void } = $props();
+  }: { first: boolean; used: number; count: number; storageFolder: string | null; status: Status; page: string; onapplied: () => void } = $props();
 
   const groups: { name: string; pages: { id: string; title: string; blurb: string; path: string }[] }[] = [
     {
@@ -89,7 +90,7 @@
   let body = $state<HTMLElement>();
   const choices = (open: string[], on: string[] = []) => [...new Set([...open, ...on])].sort();
   const before = $derived<Settings | null>(saved ? JSON.parse(saved) : null);
-  const savedFolder = $derived(draft !== null && draft.folder === before?.folder);
+  const savedFolder = $derived(draft !== null && draft.folder === before?.folder && draft.folder === storageFolder);
   // a new steamgriddb key, '' to clear the saved one, null to leave it
   let key = $state<string | null>(null);
   const changed = $derived(draft !== null && (JSON.stringify(draft) !== saved || key !== null));

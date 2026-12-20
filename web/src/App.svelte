@@ -55,6 +55,8 @@
   // Refresh replaces the full snapshot. Pending stars and removals live in
   // separate reactive collections, so individual clip fields need no proxies.
   let found = $state.raw<readonly Clip[]>([]);
+  // The totals may come from an older folder while its replacement scan is pending.
+  let storageFolder = $state<string | null>(null);
   // An empty library only says so once a clip listing has succeeded.
   let loaded = $state(false);
   let libraryError = $state('');
@@ -145,9 +147,13 @@
   });
 
   const refreshClips = refreshReader(
-    () => invoke<Clip[]>('clips'),
-    (items) => {
+    async () => {
+      const folder = settings?.folder ?? null;
+      return { folder, items: await invoke<Clip[]>('clips') };
+    },
+    ({ folder, items }) => {
       found = items;
+      storageFolder = folder === settings?.folder ? folder : null;
       loaded = true;
       libraryError = '';
       reconcile(found, gone, stars);
@@ -161,8 +167,14 @@
   const refreshSettings = refreshReader(
     () => invoke<Settings>('settings'),
     (prefs, current) => {
-      if (prefs.folder !== settings?.folder) disk = null;
+      const folderChanged = prefs.folder !== settings?.folder;
       settings = prefs;
+      if (folderChanged) {
+        disk = null;
+        storageFolder = null;
+        // A clip read started before we knew this folder can't prove its totals.
+        refreshClips();
+      }
       invoke<Disk>('disk', { folder: prefs.folder }).then(
         (d) => { if (current()) disk = d; },
         () => { if (current()) disk = null; }
@@ -457,7 +469,7 @@
 
   {#if area === 'settings'}
     {#await preferences() then Preferences}
-      <Preferences {first} {used} {status} count={storage.recordings} bind:page onapplied={applied} />
+      <Preferences {first} {used} {status} {storageFolder} count={storage.recordings} bind:page onapplied={applied} />
     {/await}
   {:else}
     {#if sided}<aside class="side">
