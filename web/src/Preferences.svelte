@@ -73,7 +73,8 @@
   let playing = $state<string[]>([]);
   let windowed = $state<string[]>([]);
   let mics = $state<Mic[]>([]);
-  let disk = $state<Disk | null>(null);
+  let diskSample = $state<{ folder: string; value: Disk } | null>(null);
+  const disk = $derived(diskSample && diskSample.folder === draft?.folder ? diskSample.value : null);
   // null until the games have been looked for
   let games = $state<AutoGame[] | null>(null);
   let gamesError = $state('');
@@ -88,6 +89,7 @@
   let body = $state<HTMLElement>();
   const choices = (open: string[], on: string[] = []) => [...new Set([...open, ...on])].sort();
   const before = $derived<Settings | null>(saved ? JSON.parse(saved) : null);
+  const savedFolder = $derived(draft !== null && draft.folder === before?.folder);
   // a new steamgriddb key, '' to clear the saved one, null to leave it
   let key = $state<string | null>(null);
   const changed = $derived(draft !== null && (JSON.stringify(draft) !== saved || key !== null));
@@ -173,7 +175,15 @@
   }
 
   $effect(() => {
-    if (draft?.folder) invoke<Disk>('disk', { folder: draft.folder }).then((d) => (disk = d), () => (disk = null));
+    const folder = draft?.folder;
+    diskSample = null;
+    if (!folder) return;
+    let active = true;
+    invoke<Disk>('disk', { folder }).then(
+      (value) => { if (active && draft?.folder === folder) diskSample = { folder, value }; },
+      () => { if (active && draft?.folder === folder) diskSample = null; }
+    );
+    return () => { active = false; };
   });
 
   // rows are matched on what they say, so every page is searched without a list kept beside the markup
@@ -624,8 +634,18 @@
                 <button class="gel" onclick={pickFolder}>Change</button>
               </div>
               <div class="row">
-                <span class="row-label">Space used<small>{count} {count === 1 ? 'clip' : 'clips'}{disk ? `, ${size(disk.free)} free of ${size(disk.total)} on this drive` : ''}</small></span>
-                {#if disk}<span class="meter"><span class="used" style:width="{Math.min(100, ((disk.total - disk.free) / disk.total) * 100)}%"></span><span class="ours" style:width="{Math.min(100, (used / disk.total) * 100)}%"></span></span>{/if}
+                <span class="row-label">
+                  {savedFolder ? 'Space used' : 'Selected drive'}
+                  {#if savedFolder || disk}
+                    <small>{savedFolder ? `${count} ${count === 1 ? 'clip' : 'clips'}` : ''}{disk ? `${savedFolder ? ', ' : ''}${size(disk.free)} free of ${size(disk.total)} on this drive` : ''}</small>
+                  {/if}
+                </span>
+                {#if disk}
+                  <span class="meter">
+                    <span class="used" style:width="{Math.min(100, ((disk.total - disk.free) / disk.total) * 100)}%"></span>
+                    {#if savedFolder}<span class="ours" style:width="{Math.min(100, (used / disk.total) * 100)}%"></span>{/if}
+                  </span>
+                {/if}
                 <span class="mono">{size(used)}</span>
               </div>
             </div>
