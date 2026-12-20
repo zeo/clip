@@ -640,6 +640,27 @@ test('Library edits share untouched snapshots and only replace the rows with cha
   assert.equal(withEdits(found, gone, stars), found);
 });
 
+test('A single pending star reuses an unchanged snapshot and changes all matching rows', () => {
+  const first = Object.freeze({ ...clip('one'), path: 'same', starred: true });
+  const twin = Object.freeze({ ...first, name: 'another visible entry' });
+  const other = Object.freeze({ ...clip('two'), path: 'other', starred: false });
+  const found = [first, twin, other];
+  let reads = 0;
+  class PendingStars extends Map {
+    get(path) { reads++; return super.get(path); }
+  }
+  assert.equal(withEdits(found, new Set(), new PendingStars([['same', true]])), found);
+  assert.equal(withEdits(found, new Set(), new PendingStars([['gone', true]])), found);
+  const readonly = Object.freeze(found);
+  const changed = withEdits(readonly, new Set(), new PendingStars([['same', false]]));
+  assert.deepEqual(changed.map((row) => row.starred), [false, false, false]);
+  assert.equal(changed[2], other);
+  assert.deepEqual(readonly.map((row) => row.starred), [true, true, false]);
+  const kept = withEdits(readonly, new Set(['other']), new PendingStars([['same', false]]));
+  assert.deepEqual(kept, changed.slice(0, 2));
+  assert.equal(reads, 0);
+});
+
 test('Refresh keeps pending removals and conflicting stars until the first matching clip catches up', () => {
   const clips = Object.freeze([
     { path: 'a', starred: true }, { path: 'b', starred: false },

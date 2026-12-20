@@ -272,8 +272,22 @@ export function games(clips: readonly Clip[]): Game[] {
 // Apply pending library edits without copying an untouched snapshot.
 export function withEdits(found: readonly Clip[], gone: ReadonlySet<string>, stars: ReadonlyMap<string, boolean>): readonly Clip[] {
   if (!found.length) return found;
-  const kept = gone.size ? found.filter((clip) => !gone.has(clip.path)) : found;
+  const filtered = gone.size ? found.filter((clip) => !gone.has(clip.path)) : undefined;
+  const kept = filtered ?? found;
   if (!stars.size) return kept;
+  if (stars.size === 1) {
+    // Use the one pending value rather than asking the reactive map about
+    // every clip. Keep the snapshot when disk already agrees with the edit.
+    const entry = stars.entries().next().value;
+    if (!entry) return kept;
+    const [path, starred] = entry;
+    let edited = filtered; // already a new array if removals filtered it
+    for (let i = 0; i < kept.length; i++) {
+      const clip = kept[i];
+      if (clip.path === path && clip.starred !== starred) (edited ??= [...kept])[i] = { ...clip, starred };
+    }
+    return edited ?? kept;
+  }
   return kept.map((clip) => {
     const starred = stars.get(clip.path);
     return starred === undefined || starred === clip.starred ? clip : { ...clip, starred };
