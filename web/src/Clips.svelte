@@ -20,6 +20,7 @@
   // the one clip in the tab order, the first until another takes focus
   let focused = $state<string | null>(null);
   const selected = new SvelteSet<string>();
+  let selectionRevision = 0;
   // where a shift click's range starts, and what the last range from there added
   let anchor: string | null = null;
   const ranged = rangePicker(selected);
@@ -90,6 +91,7 @@
     const from = anchor === null ? -1 : clips.findIndex((c) => c.path === anchor);
     const to = clips.indexOf(clip);
     if (to < 0) return;
+    selectionRevision++;
     if (range && from >= 0) {
       // a range redrawn from the same start gives back what the last one took, as explorer does
       ranged.pick(clips, from, to);
@@ -103,11 +105,20 @@
 
   function clearPicks() {
     selected.clear();
+    selectionRevision++;
     ranged.invalidate();
   }
 
   function pickAll() {
     for (const clip of clips) selected.add(clip.path);
+    selectionRevision++;
+    ranged.invalidate();
+  }
+
+  function forgetPicks(paths: readonly string[]) {
+    let changed = false;
+    for (const path of paths) if (selected.delete(path)) changed = true;
+    if (changed) selectionRevision++;
     ranged.invalidate();
   }
 
@@ -119,18 +130,22 @@
   }
 
   async function join() {
+    if (joining !== null || !joinable) return;
     // oldest first, the order they happened in
     const paths = [...picked].sort((a, b) => a.modified - b.modified).map((clip) => clip.path);
+    const started = selectionRevision;
     joining = 0;
-    const heard = await listen<number>('export-progress', (e) => (joining = e.payload));
+    let heard: (() => void) | undefined;
     try {
+      heard = await listen<number>('export-progress', (e) => (joining = e.payload));
       const out = await invoke<string>('join', { paths });
-      clearPicks();
+      // Keep any picks made while this join was in flight, and any filtered-out picks.
+      if (started === selectionRevision) forgetPicks(paths);
       say(`Joined ${paths.length} clips into ${out.split(/[\\/]/).pop()}`);
     } catch (e) {
       say(String(e), true);
     } finally {
-      heard();
+      heard?.();
       joining = null;
     }
   }
@@ -140,12 +155,9 @@
     if (gone.length < chosen.length) say(`Clips in other apps' folders stay, clip only reads them`, true);
     if (gone.length === 0) return;
     const next = afterRemoval(clips, gone);
-    discard(
-      gone.map((clip) => clip.path),
-      gone.length === 1 ? title(gone[0]) : `${gone.length} clips`
-    );
-    for (const clip of gone) selected.delete(clip.path);
-    ranged.invalidate();
+    const paths = gone.map((clip) => clip.path);
+    discard(paths, gone.length === 1 ? title(gone[0]) : `${gone.length} clips`);
+    forgetPicks(paths);
     if (next && box?.contains(document.activeElement)) move(next.path);
   }
 
@@ -430,23 +442,27 @@
     </section>
   {/each}
 </div>
-{#if picked.length > 0}
-  <div class="selection" role="toolbar" aria-label="Selected clips">
-    <span class="mono">{picked.length} selected, {size(picked.reduce((total, clip) => total + clip.bytes, 0))}</span>
+{#if picking || joining !== null}
+  <div class="selection" role="toolbar" aria-label={picking ? 'Selected clips' : 'Join clips'}>
+    {#if picking}<span class="mono">{picked.length} selected, {size(picked.reduce((total, clip) => total + clip.bytes, 0))}</span>{/if}
     <span class="grow"></span>
-    {#if picked.length < clips.length}<button class="gel" onclick={pickAll}>Select all <kbd>Ctrl+A</kbd></button>{/if}
-    <button class="gel" onclick={() => star(picked.map((clip) => clip.path), !allStarred)}>
-      {allStarred ? 'Unstar' : 'Star'}
-    </button>
-    <button class="gel" onclick={() => copy(picked)}>Copy <kbd>Ctrl+C</kbd></button>
+    {#if picking}
+      {#if picked.length < clips.length}<button class="gel" onclick={pickAll}>Select all <kbd>Ctrl+A</kbd></button>{/if}
+      <button class="gel" onclick={() => star(picked.map((clip) => clip.path), !allStarred)}>
+        {allStarred ? 'Unstar' : 'Star'}
+      </button>
+      <button class="gel" onclick={() => copy(picked)}>Copy <kbd>Ctrl+C</kbd></button>
+    {/if}
     {#if joining !== null}
       <span class="mono" role="status">Joining {joining}%</span>
       <button class="gel" onclick={() => invoke('cancel_export')}>Cancel</button>
     {:else if joinable}
       <button class="gel" title="One clip of these, oldest first" onclick={join}>Join</button>
     {/if}
-    <button class="gel danger" onclick={() => remove(picked)}>Delete <kbd>Del</kbd></button>
-    <button class="gel" onclick={clearPicks}>Clear <kbd>Esc</kbd></button>
+    {#if picking}
+      <button class="gel danger" onclick={() => remove(picked)}>Delete <kbd>Del</kbd></button>
+      <button class="gel" onclick={clearPicks}>Clear <kbd>Esc</kbd></button>
+    {/if}
   </div>
 {/if}
 
