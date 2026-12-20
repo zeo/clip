@@ -213,8 +213,10 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
         if (mine !== turn) return;
         if (fill) {
           const scale = Math.max(width / picture.width, height / picture.height);
-          [node.width, node.height] = [width, height];
           const [w, h] = [Math.min(picture.width, width / scale), Math.min(picture.height, height / scale)];
+          // a picture smaller than its box keeps its own pixels and the page stretches the canvas, as
+          // it would an <img>, instead of drawing it larger
+          [node.width, node.height] = scale > 1 ? [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))] : [width, height];
           drawSmaller(node, picture, [(picture.width - w) / 2, (picture.height - h) / 2, w, h]);
         } else {
           [node.width, node.height] = fitted(width, height, picture.width, picture.height);

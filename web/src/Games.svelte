@@ -49,7 +49,7 @@
       {#if found?.hero}
         <canvas use:hero={found.hero}></canvas>
       {:else}
-        {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
+        {#key newest.path}<Thumb clip={newest} badge={false} cover={hero} />{/key}
       {/if}
       {#if found?.logo}<canvas class="banner-logo" use:logo={found.logo}></canvas>{/if}
       <div class="banner-foot">

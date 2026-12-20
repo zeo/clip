@@ -69,14 +69,14 @@
 <script lang="ts">
   import { clock, type Clip } from './types';
 
-  // a game's cover or banner crops the still to a shape of its own, and there's one per game, so
-  // it stays an <img>
+  // a game's cover or banner crops the still to its own shape, drawn with the stills of the art it
+  // stands in for
   let {
     clip,
     live = false,
     badge = true,
-    cover = false
-  }: { clip: Clip; live?: boolean; badge?: boolean; cover?: boolean } = $props();
+    cover
+  }: { clip: Clip; live?: boolean; badge?: boolean; cover?: ReturnType<typeof canvasStills> } = $props();
   let made = $state<string | null>(null);
   let failed = $state(false);
   const shown = $derived(clip.thumb ?? made);
@@ -130,7 +130,7 @@
 </script>
 
 <div class="thumb" use:watch>
-  {#if near && shown && cover}<img src={fileSrc(shown)} alt="" draggable="false" />{:else if near && shown}<canvas use:still={shown}></canvas>{:else if failed}<span class="thumb-none">No preview</span>{/if}
+  {#if near && shown && cover}<canvas use:cover={shown}></canvas>{:else if near && shown}<canvas use:still={shown}></canvas>{:else if failed}<span class="thumb-none">No preview</span>{/if}
   {#if near && live && clip.kind === 'clip'}
     <!-- svelte-ignore a11y_media_has_caption -->
     <video use:unloadVideo src={fileSrc(clip.path)} autoplay muted loop></video>

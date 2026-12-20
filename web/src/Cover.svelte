@@ -31,7 +31,7 @@
     {#if cover}
       <canvas use:still={cover}></canvas>
     {:else if near}
-      {#key newest.path}<Thumb clip={newest} badge={false} cover />{/key}
+      {#key newest.path}<Thumb clip={newest} badge={false} cover={still} />{/key}
       <span class="cover-plain"><Icon app={game.app} icon={game.icon} size={40} /></span>
     {/if}
   </span>
