@@ -14,7 +14,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, day, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
 const { bitmap, saveCapturedImage } = await import('../web/src/pictures.ts');
 hooks.deregister();
 
@@ -58,6 +58,28 @@ test('Saved time labels share a modern minute without caching historical offsets
     assert.equal(calls, 6);
   } finally {
     hook.deregister();
+  }
+});
+
+test('Saved day labels use local calendar days through both DST changes', (t) => {
+  const originalZone = process.env.TZ;
+  process.env.TZ = 'America/New_York';
+  try {
+    // The local day before March 9 has 23 hours, and the one before November 2 has 25.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-03-09T12:00:00-04:00') });
+    assert.notEqual(day(Date.parse('2026-03-07T23:59:59-05:00')), 'Yesterday');
+    assert.equal(day(Date.parse('2026-03-08T00:00:00-05:00')), 'Yesterday');
+    assert.equal(day(Date.parse('2026-03-09T00:00:00-04:00')), 'Today');
+    assert.notEqual(day(Date.parse('2026-03-10T00:00:00-04:00')), 'Today');
+
+    t.mock.timers.setTime(Date.parse('2026-11-02T12:00:00-05:00'));
+    assert.notEqual(day(Date.parse('2026-10-31T23:59:59-04:00')), 'Yesterday');
+    assert.equal(day(Date.parse('2026-11-01T00:00:00-04:00')), 'Yesterday');
+    assert.equal(day(Date.parse('2026-11-01T23:59:59-05:00')), 'Yesterday');
+    assert.equal(day(Date.parse('2026-11-02T00:00:00-05:00')), 'Today');
+  } finally {
+    if (originalZone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalZone;
   }
 });
 

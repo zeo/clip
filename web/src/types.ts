@@ -241,9 +241,11 @@ export function at(ms: number): string {
 
 export function day(ms: number): string {
   const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  if (ms >= start.getTime()) return 'Today';
-  if (ms >= start.getTime() - 864e5) return 'Yesterday';
+  // Move by local midnights: a calendar day need not contain 24 hours.
+  if (ms >= start.setHours(0, 0, 0, 0)) {
+    return ms < start.setHours(24, 0, 0, 0) ? 'Today' : date.format(ms);
+  }
+  if (ms >= start.setHours(-24, 0, 0, 0)) return 'Yesterday';
   return date.format(ms);
 }
 
