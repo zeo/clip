@@ -1,7 +1,7 @@
 # Empty, metadata-only, first video preview or screenshot stills on a disposable hosted Windows
 # runner. No real clips, games, installer or signed release. The sampler and fixture are from
 # zeo/termie@b9801a7bedad517b462f23914fdbf285f30165bc, tests/idle.
-param([switch]$Preview, [switch]$Shots, [ValidateSet('0','6000','30000')][int]$Metadata = 0)
+param([switch]$Preview, [switch]$Shots, [switch]$MediaList, [ValidateSet('0','6000','30000')][int]$Metadata = 0)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
 
@@ -59,6 +59,11 @@ public static class ClipWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+    [StructLayout(LayoutKind.Sequential)] public struct IO_COUNTERS {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+    [DllImport("kernel32.dll")] public static extern bool GetProcessIoCounters(IntPtr process, out IO_COUNTERS counters);
     public static bool Ping(IntPtr hwnd) {
         UIntPtr result;
         return SendMessageTimeout(hwnd, 0, UIntPtr.Zero, IntPtr.Zero, 2, 2000, out result) != IntPtr.Zero;
@@ -330,6 +335,7 @@ function Write-LibraryFixture([string]$File, [int]$Count) {
 
 if ($Metadata -and ($Preview -or $Shots)) { throw 'Metadata is a cold tray test only' }
 if ($Preview -and $Shots) { throw 'Run the preview and screenshot tests separately' }
+if ($MediaList -and ($Preview -or $Shots -or $Metadata)) { throw 'Run the generated-media pilot separately' }
 $id = 'idle-' + [guid]::NewGuid().ToString('N')
 $name = 'clip-recorder-' + $id
 $dir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $name
@@ -339,6 +345,14 @@ $thumbs = Join-Path $cache 'thumbs'
 # Refuse to reuse a profile, even if a generated name happens to collide.
 foreach ($path in @($dir, $cache, $folder, $thumbs)) {
     New-Item -ItemType Directory -Path $path | Out-Null
+}
+$sources = @()
+if ($MediaList) {
+    $mediaRoot = $folder
+    node "$PSScriptRoot/library-media.mjs" seed $mediaRoot
+    if ($LASTEXITCODE) { throw 'Could not seed the generated-media pilot' }
+    $folder = Join-Path $mediaRoot 'owned'
+    $sources = @(Join-Path $mediaRoot 'external')
 }
 if ($Preview) {
     # Synthetic H.264, 24fps: red 0–0.5s, lime 0.5–2s. No personal media.
@@ -372,9 +386,10 @@ if ($Metadata) {
 }
 $settings = @{
     folder = $folder; startWithWindows = $false; openOnStart = $false; closeToTray = $true
-    auto = @(); sources = @(); mic = $false; record = @(); hotkeys = @()
+    auto = @(); sources = $sources; mic = $false; record = @(); hotkeys = @()
     ignore = @(Get-Process | ForEach-Object { $_.ProcessName.ToLowerInvariant() + '.exe' } | Sort-Object -Unique)
 }
+if ($MediaList) { $settings.keepDays = 0; $settings.cap = 0 }
 $settings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'settings.json') -Encoding utf8NoBOM
 $info = [Diagnostics.ProcessStartInfo]::new()
 $info.FileName = (Resolve-Path "$PSScriptRoot/../../target/release/clip.exe").Path
@@ -382,7 +397,7 @@ $info.UseShellExecute = $false
 $info.Environment['CLIP_PROFILE'] = $id
 
 $stagePort = 0
-if ($Shots) {
+if ($Shots -or $MediaList) {
     # Ceri enables its loopback inspector only for this disposable profile.
     $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $socket.Start()
@@ -398,6 +413,35 @@ try {
         (Test-Path -LiteralPath (Join-Path $cache 'icon.png')) -and (Test-Phase 'tray')
     }
     if (Test-Path -LiteralPath (Join-Path $dir 'settings.json.bad')) { throw 'Seed settings were rejected' }
+    if ($MediaList) {
+        Wait-For 'isolated library inspector' {
+            @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $stagePort -State Listen -ErrorAction SilentlyContinue |
+                Where-Object OwningProcess -eq $app.Id).Count -eq 1
+        }
+        Open-Clip
+        # The initial app list ran while opening the window. Measure repeated
+        # real refreshes on these warm generated files, not cold disk seeking.
+        $app.Refresh()
+        $cpu = $app.TotalProcessorTime.TotalMilliseconds
+        $before = [ClipWindow+IO_COUNTERS]::new()
+        if (![ClipWindow]::GetProcessIoCounters($app.Handle, [ref]$before)) { throw 'Cannot sample fixture I/O' }
+        node "$PSScriptRoot/library-media.mjs" baseline $mediaRoot $stagePort
+        if ($LASTEXITCODE) { throw 'Generated-media baseline failed' }
+        $app.Refresh()
+        $after = [ClipWindow+IO_COUNTERS]::new()
+        if (![ClipWindow]::GetProcessIoCounters($app.Handle, [ref]$after)) { throw 'Cannot resample fixture I/O' }
+        [pscustomobject]@{
+            phase = 'generated-mp4-warm-library-process-delta'
+            clipCpuMs = [Math]::Round($app.TotalProcessorTime.TotalMilliseconds - $cpu, 2)
+            readOperations = $after.ReadOperationCount - $before.ReadOperationCount
+            readBytes = $after.ReadTransferCount - $before.ReadTransferCount
+            scope = 'whole fixture process across inspector connection and seven clips calls; not file-open counts'
+        } | ConvertTo-Json -Compress
+        node "$PSScriptRoot/library-media.mjs" freshness $mediaRoot $stagePort
+        if ($LASTEXITCODE) { throw 'Generated-media freshness checks failed' }
+        Close-Clip
+        return
+    }
     if ($Metadata) {
         Record-Idle "cold-tray-$Metadata" 'tray'
         if ((Test-Path -LiteralPath "$library.bad") -or (Get-FileHash -LiteralPath $library).Hash -ne $digest) {
@@ -459,25 +503,25 @@ try {
         node --disable-warning=ExperimentalWarning "$PSScriptRoot/screenshot-stages.mjs" $stagePort $folder
         if ($LASTEXITCODE) { throw 'The separate screenshot stage probe failed' }
         Close-Clip
-        return
+    } else {
+        Record-Idle 'cold-tray' 'tray'
+        Open-Clip
+        Record-Idle 'visible' 'visible'
+
+        if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 6)) { throw 'Minimize request failed' }
+        Wait-For 'minimized' { Test-Phase 'minimized' }
+        Record-Idle 'minimized' 'minimized'
+
+        if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 9)) { throw 'Restore request failed' }
+        Wait-For 'restored' { Test-Phase 'visible' }
+        Record-Idle 'restored' 'visible'
+
+        Close-Clip
+        Record-Idle 'closed-to-tray' 'tray'
+        Open-Clip
+        Record-Idle 'reopened' 'visible'
+        if (Get-ChildItem -LiteralPath $folder -File -Recurse) { throw 'Unexpected media in empty test profile' }
     }
-    Record-Idle 'cold-tray' 'tray'
-    Open-Clip
-    Record-Idle 'visible' 'visible'
-
-    if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 6)) { throw 'Minimize request failed' }
-    Wait-For 'minimized' { Test-Phase 'minimized' }
-    Record-Idle 'minimized' 'minimized'
-
-    if (![ClipWindow]::ShowWindowAsync([ClipWindow]::Main($app.Id), 9)) { throw 'Restore request failed' }
-    Wait-For 'restored' { Test-Phase 'visible' }
-    Record-Idle 'restored' 'visible'
-
-    Close-Clip
-    Record-Idle 'closed-to-tray' 'tray'
-    Open-Clip
-    Record-Idle 'reopened' 'visible'
-    if (Get-ChildItem -LiteralPath $folder -File -Recurse) { throw 'Unexpected media in empty test profile' }
 } finally {
     # Closing normally returns to the tray. Terminate only the instance this
     # diagnostic started; the disposable runner owns its temporary profile.
@@ -486,5 +530,11 @@ try {
         if (!$app.WaitForExit(10000)) { throw 'Clip did not stop' }
     }
     $app.Dispose()
+}
+if ($Shots) {
+    # The screenshot profile has stopped. Use a fresh generated library so
+    # measuring MP4 refresh does not change any screenshot baseline above.
+    & pwsh -NoLogo -NoProfile -File $PSCommandPath -MediaList
+    if ($LASTEXITCODE) { throw 'The separate generated-media pilot failed' }
 }
 Write-Output ("Binary SHA256: {0}; Windows: {1}" -f (Get-FileHash $info.FileName).Hash, [Environment]::OSVersion.Version)
