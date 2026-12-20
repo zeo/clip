@@ -1,3 +1,17 @@
+// Reopening the same clip starts a different visit. A pending rename or save
+// may refresh the library, but only the visit that started it may follow it.
+export type EditorVisit = Readonly<{ path: string }>;
+
+export async function followEditorMove(
+  visit: EditorVisit,
+  refresh: () => Promise<void>,
+  current: () => EditorVisit | null,
+  follow: () => void
+) {
+  await refresh();
+  if (current() === visit) follow();
+}
+
 // Keep keyboard ranges and editor siblings in display order. A normal newest-first
 // snapshot already has each session together, and ungrouped shelves use list order
 // directly. Only interleaved sessions need a second array of clip references.

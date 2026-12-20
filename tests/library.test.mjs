@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
+import { followEditorMove, libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh } from '../web/src/refresh.ts';
-import { changeMix, preparePlayers, seekPreview } from '../web/src/players.ts';
+import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from '../web/src/players.ts';
 import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill } from '../web/src/stills.ts';
 
 // The keyboard map is the only UI dependency in types.ts; don't start the desktop host.
@@ -98,6 +98,57 @@ test('Library session rows keep displayed order for ranges and editor siblings',
       result.clips.forEach((clip, i) => assert.equal(clip, flat[i]));
       if (result.clips.every((clip, i) => clip === listed[i])) assert.equal(result.clips, listed);
     }
+  }
+});
+
+function pendingEditorMove() {
+  const visit = { path: 'rewind.mp4' };
+  const state = { editor: visit, siblings: ['before.mp4', visit.path, 'after.mp4'], library: [] };
+  const saved = Promise.withResolvers();
+  const reading = Promise.withResolvers();
+  const readStarted = Promise.withResolvers();
+  const moved = saved.promise.then((to) => followEditorMove(
+    visit,
+    async () => {
+      readStarted.resolve();
+      await reading.promise;
+      state.library.push(to);
+    },
+    () => state.editor,
+    () => {
+      state.siblings = state.siblings.map((path) => path === visit.path ? to : path);
+      state.editor = { path: to };
+    }
+  ));
+  return { state, saved, reading, readStarted, moved };
+}
+
+test('A late rewind save refreshes the library without following a closed or reopened editor', async () => {
+  for (const other of [null, { path: 'elsewhere.mp4' }, { path: 'rewind.mp4' }]) {
+    const { state, saved, reading, moved } = pendingEditorMove();
+    state.editor = other;
+    const siblings = state.siblings = ['new-first.mp4', other?.path ?? 'new-last.mp4'];
+    saved.resolve('saved.mp4');
+    reading.resolve();
+    await moved;
+    assert.equal(state.editor, other);
+    assert.equal(state.siblings, siblings);
+    assert.deepEqual(state.library, ['saved.mp4']);
+  }
+});
+
+test('Rename follows its original editor after the library read, unless navigation moves it on', async () => {
+  for (const leaveDuringRefresh of [false, true]) {
+    const { state, saved, reading, readStarted, moved } = pendingEditorMove();
+    const other = { path: 'next.mp4' };
+    saved.resolve('renamed.mp4');
+    await readStarted.promise;
+    if (leaveDuringRefresh) state.editor = other;
+    reading.resolve();
+    await moved;
+    assert.deepEqual(state.editor, leaveDuringRefresh ? other : { path: 'renamed.mp4' });
+    assert.deepEqual(state.siblings, ['before.mp4', leaveDuringRefresh ? 'rewind.mp4' : 'renamed.mp4', 'after.mp4']);
+    assert.deepEqual(state.library, ['renamed.mp4']);
   }
 });
 
@@ -607,6 +658,29 @@ test('Trim limits respect the nearest untouched parts; shaded gaps preserve rang
   assert.deepEqual(trimGaps([[1, 2], [2, 4], [4.5, 7]], 11), [[0, 1], [4, 4.5], [7, 11]]);
   assert.deepEqual(trimGaps([], 7), [[0, 7]]);
   assert.deepEqual(trimGaps([[0, 4]], 4), []);
+});
+
+test('Loop keeps the same ordinary frames as MP4 export, including a one-frame part', () => {
+  const ticks = (time) => Math.trunc(time * 10_000_000);
+  for (const fps of [24, 30, 60, 120]) {
+    const frame = (i) => i / fps;
+    const parts = [[frame(fps), frame(fps + 1)], [frame(2 * fps), frame(2 * fps + 4)]];
+    for (let i = 0; i <= 3 * fps; i++) {
+      const sample = Math.floor(i * 10_000_000 / fps);
+      const exported = parts.some(([start, end]) => ticks(start) <= sample && sample < ticks(end));
+      // seekPreview lands one quarter of a frame into the same sample.
+      const currentTime = frame(i) + 0.25 / fps;
+      assert.equal(loopSeekTarget(parts, currentTime) === undefined, exported, `${fps} fps, frame ${i}`);
+    }
+  }
+});
+
+test('Loop seeks across a gap and wraps to zero without seeking between touching parts', () => {
+  const parts = [[0, 1], [1, 2], [3, 4]];
+  assert.equal(loopSeekTarget(parts, 1), undefined);
+  assert.equal(loopSeekTarget(parts, 2), 3);
+  assert.equal(loopSeekTarget(parts, 3), undefined);
+  assert.equal(loopSeekTarget(parts, 4), 0);
 });
 
 test('Scrubbing skips only repeated paused-frame requests; other seeks still run', () => {

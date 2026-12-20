@@ -57,6 +57,12 @@ export function changeMix(
   }
 }
 
+// Use the same half-open ranges as export: the frame just before an end is kept.
+export function loopSeekTarget(parts: readonly (readonly [number, number])[], time: number) {
+  const part = parts.find(([, end]) => time < end) ?? parts[0];
+  return part && (time < part[0] || time >= part[1]) ? part[0] : undefined;
+}
+
 // Put the playhead just into the requested frame. Pointer events can report
 // the same paused frame many times; don't queue another decoder seek for it.
 export function seekPreview(video: HTMLVideoElement, time: number, fps: number, repeat: boolean) {

@@ -7,6 +7,7 @@
   import Games from './Games.svelte';
   import Home from './Home.svelte';
   import { bitmap } from './pictures';
+  import { followEditorMove, type EditorVisit } from './navigation';
   import { libraryRefresh } from './refresh';
   import Icon from './Icon.svelte';
   import { canvasStills } from './stills';
@@ -44,7 +45,8 @@
   let area = $state<Area>('home');
   let shelf = $state<Shelf>('games');
   let game = $state<string | null>(null);
-  let opened = $state<string | null>(null);
+  let editor = $state.raw<EditorVisit | null>(null);
+  const opened = $derived(editor?.path ?? null);
   // a whole buffer saved to be cut down, open until it's kept, cut or thrown away
   let rewound = $state<string | null>(null);
   let page = $state('hotkeys');
@@ -79,7 +81,7 @@
   });
   function open(clip: Clip, list?: Clip[]) {
     if (list) siblings = list.map((c) => c.path);
-    opened = clip.path;
+    editor = { path: clip.path };
   }
   const listed = $derived(games(clips));
   const show = $derived(game || shelf === 'games' ? 'all' : shelf);
@@ -163,6 +165,13 @@
     );
   });
 
+  function moved(visit: EditorVisit, to: string) {
+    return followEditorMove(visit, refresh, () => editor, () => {
+      siblings = siblings.map((path) => (path === visit.path ? to : path));
+      editor = { path: to };
+    });
+  }
+
   onMount(() => {
     invoke<Status>('status').then((s) => (status = s));
     invoke<boolean>('first_run').then((f) => (first = f));
@@ -176,7 +185,8 @@
       listen<[string, boolean]>('saved', (e) => say(...e.payload)),
       listen<string>('rewind', (e) => {
         go('library');
-        opened = rewound = e.payload;
+        rewound = e.payload;
+        editor = { path: rewound };
       }),
       win.onResized(sized)
     ];
@@ -186,7 +196,7 @@
   function go(next: Area) {
     area = next;
     game = null;
-    opened = null;
+    editor = null;
     quick = false;
   }
 
@@ -209,7 +219,7 @@
   // back on the list, the clip that was open keeps the focus
   async function close() {
     const was = opened;
-    opened = null;
+    editor = null;
     await tick();
     if (was) document.querySelector<HTMLElement>(`.view [data-path="${CSS.escape(was)}"]`)?.focus();
   }
@@ -468,24 +478,21 @@
     </aside>{/if}
 
     <main class="stage" class:wide={!sided}>
-      {#if current}
-        {#key current.path}
+      {#if current && editor}
+        {#key editor}
           {#if current.kind === 'image'}
             {#await shot() then Shot}<Shot clip={current} prev={step.prev} next={step.next} onopen={open} onclose={close} />{/await}
           {:else}
           {#await clipPage() then ClipPage}
           <ClipPage
             clip={current}
+            visit={editor}
             rewind={current.path === rewound}
             prev={step.prev}
             next={step.next}
             onopen={open}
             onclose={close}
-            onmoved={async (to) => {
-              siblings = siblings.map((path) => (path === opened ? to : path));
-              await refresh();
-              opened = to;
-            }}
+            onmoved={moved}
           />
           {/await}
           {/if}

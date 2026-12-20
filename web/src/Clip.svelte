@@ -4,13 +4,15 @@
   import { CANCELLED, LONGEST, cancelGif, gif, type GifTask } from './gif';
   import Icon from './Icon.svelte';
   import { encode } from './pictures';
-  import { changeMix, preparePlayers, seekPreview } from './players';
+  import type { EditorVisit } from './navigation';
+  import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from './players';
   import { unloadVideo } from './stills';
   import { at, clock, day, size, title, trimBounds, trimGaps, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
 
   let {
     clip,
+    visit,
     rewind = false,
     prev,
     next,
@@ -19,13 +21,16 @@
     onmoved
   }: {
     clip: Clip;
+    visit: EditorVisit;
     rewind?: boolean;
     prev?: Clip;
     next?: Clip;
     onopen: (clip: Clip) => void;
     onclose: () => void;
-    onmoved: (path: string) => void;
+    onmoved: (visit: EditorVisit, path: string) => void;
   } = $props();
+  // This component is keyed by the visit, whose operations can finish after it leaves.
+  const owner = untrack(() => ({ visit, rewind }));
 
   type Lane = { name: string; audio: HTMLAudioElement; peaks: string; muted: boolean; solo: boolean };
   // as many as track_audio sends
@@ -212,8 +217,8 @@
     videoFrame = 0;
     if (!video) return;
     now = video.currentTime;
-    const [a, b] = ahead(now);
-    if (loop && (now < a || now >= b)) seek(a);
+    const target = loop ? loopSeekTarget(parts, now) : undefined;
+    if (target !== undefined) seek(target);
     else {
       for (const i of audible) {
         const audio = lanes[i].audio;
@@ -257,9 +262,6 @@
     choose(now);
   }
 
-  // the kept part playing at t or the next one, round to the first after the last
-  const ahead = (t: number) => parts.find(([, b]) => t < b - 1 / fps) ?? parts[0];
-
   // the part under t is the one the handles and I and O move
   function choose(t: number) {
     const i = others.findIndex(([a, b]) => t >= a && t < b);
@@ -285,8 +287,8 @@
   function toggle() {
     if (!video) return;
     if (!video.paused) return video.pause();
-    const [a, b] = ahead(now);
-    if (loop && (now < a || now >= b - 1 / fps)) seek(a);
+    const target = loop ? loopSeekTarget(parts, now) : undefined;
+    if (target !== undefined) seek(target);
     playVideo();
   }
 
@@ -402,10 +404,10 @@
       say('Export cancelled');
     }
     if (!out) return;
-    if (rewind && !animated) {
+    if (owner.rewind && !animated) {
       say(`Saved ${named(out)}`);
       discard([path], 'the rest of the buffer');
-      return onmoved(out);
+      return onmoved(owner.visit, out);
     }
     const copied =
       fit > 0 &&
@@ -479,13 +481,13 @@
     const name = naming.trim();
     naming = null;
     if (!name || name === clip.name) return;
-    const to = await act('renaming', () => invoke<string>('rename', { path: clip.path, name }));
-    if (to) onmoved(to);
+    const to = await act('renaming', () => invoke<string>('rename', { path: owner.visit.path, name }));
+    if (to) onmoved(owner.visit, to);
   }
 
   async function keepAll() {
-    const to = await act('renaming', () => invoke<string>('rename', { path: clip.path, name: clip.name.replace(/ rewind$/, '') }));
-    if (to) onmoved(to);
+    const to = await act('renaming', () => invoke<string>('rename', { path: owner.visit.path, name: clip.name.replace(/ rewind$/, '') }));
+    if (to) onmoved(owner.visit, to);
   }
 
   function remove() {
