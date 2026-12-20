@@ -440,4 +440,218 @@ mod tests {
         assert_eq!(replay[0].1, reference[0].1);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[cfg(windows)]
+    mod cancellation_probe {
+        use super::*;
+        use std::sync::Arc;
+        use windows::core::{Result as WinResult, GUID};
+        use windows::Win32::Foundation::E_ABORT;
+        use windows::Win32::Media::MediaFoundation::*;
+        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+        struct Scratch(PathBuf);
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct Work {
+            packets: usize,
+            pcm: usize,
+            first_lane: usize,
+        }
+
+        // The same small black keyframe used by the native export test. The
+        // decode receives two real AAC tracks without a GPU or a user's file.
+        const BLACK: [u8; 58] = [
+            0, 0, 0, 1, 103, 66, 192, 10, 220, 66, 108, 4, 64, 0, 0, 3, 0, 64, 0, 0, 15, 3, 196, 137, 224, 0, 0, 0, 1,
+            104, 206, 15, 200, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0, 9, 2, 201, 201, 201, 215, 93, 117, 215, 93, 117,
+            215, 93, 117, 224,
+        ];
+
+        fn seed(path: &Path) {
+            use crate::encode::{Codec, Format};
+            use crate::ring::Packet;
+
+            let format = Format { width: 64, height: 64, fps: 30, bitrate: 300_000, codec: Codec::H264 };
+            let video: Vec<_> = (0..900)
+                .map(|i| {
+                    Arc::new(Packet { pts: format.time(i), duration: format.frame(), key: true, data: BLACK.to_vec() })
+                })
+                .collect();
+            let audio = [440.0, 660.0].map(|hz| {
+                let tone = crate::tone(hz).unwrap();
+                let tail = tone.last().unwrap();
+                let span = tail.pts + tail.duration - tone[0].pts;
+                assert!(span >= SECOND);
+                let mut lane = Vec::with_capacity(tone.len() * 16);
+                for i in 0..16 {
+                    lane.extend(tone.iter().map(|p| {
+                        Arc::new(Packet {
+                            pts: p.pts - tone[0].pts + span * i,
+                            duration: p.duration,
+                            key: p.key,
+                            data: p.data.clone(),
+                        })
+                    }));
+                }
+                lane
+            });
+            crate::save::write_mp4(path, &video, format, &audio, &["low", "high"], None).unwrap();
+        }
+
+        // Test-only counterpart of sync::each_sample. Its no-stop path must
+        // match the production PCM and peaks. A checkpoint stops between
+        // samples, after unlocking its buffer, without changing production.
+        fn read_probe(
+            reader: &IMFSourceReader,
+            stream: u32,
+            mut visit: impl FnMut(i64, &[u8]) -> bool,
+        ) -> WinResult<()> {
+            unsafe {
+                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+                reader.SetStreamSelection(stream, true)?;
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64))?;
+                loop {
+                    let (mut flags, mut time, mut sample) = (0, 0, None);
+                    reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        return Ok(());
+                    }
+                    let Some(sample) = sample else { continue };
+                    let buffer = sample.ConvertToContiguousBuffer()?;
+                    let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
+                    buffer.Lock(&mut bytes, None, Some(&mut len))?;
+                    let more = visit(time, std::slice::from_raw_parts(bytes, len as usize));
+                    buffer.Unlock()?;
+                    if !more {
+                        return Err(E_ABORT.into());
+                    }
+                }
+            }
+        }
+
+        fn measure(source: &Path, dir: &Path, budget: Option<usize>) -> (Result<Vec<Track>, String>, Work) {
+            let mut work = Work::default();
+            let mut made = Vec::new();
+            let result = crate::export::walk_tracks(source, &[], |reader, stream, name, _| {
+                let path = dir.join(format!("lane-{}.wav", made.len()));
+                let peaks = cache(&path, |put| {
+                    let mut visit = |time, data: &[u8]| {
+                        work.packets += 1;
+                        work.pcm += data.len();
+                        put(time, data);
+                        budget.is_none_or(|limit| work.pcm < limit)
+                    };
+                    let decoded = if budget.is_some() {
+                        read_probe(reader, stream, visit)
+                    } else {
+                        crate::sync::each_sample(reader, stream, |time, data| {
+                            visit(time, data);
+                        })
+                    };
+                    decoded.map_err(|error| {
+                        if budget.is_some() && error.code() == E_ABORT {
+                            "probe cancelled".into()
+                        } else {
+                            crate::export::unreadable(error)
+                        }
+                    })
+                })?;
+                if made.is_empty() {
+                    work.first_lane = work.pcm;
+                }
+                made.push(Track { name, path, peaks });
+                Ok(())
+            });
+            if result.is_err() {
+                for lane in &made {
+                    std::fs::remove_file(&lane.path).unwrap();
+                }
+            }
+            (result.map(|()| made), work)
+        }
+
+        fn assert_same(a: &[Track], b: &[Track]) {
+            assert_eq!(a.len(), 2);
+            assert_eq!(b.len(), 2);
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.peaks.len(), PEAKS);
+                assert_eq!(a.peaks, b.peaks);
+                let raw = std::fs::read(&a.path).unwrap();
+                assert!(raw.len() > BLOCK * RATE as usize * 20);
+                assert!(raw == std::fs::read(&b.path).unwrap(), "changed WAV for {}", a.name);
+            }
+        }
+
+        #[test]
+        fn native_editor_audio_can_stop_between_packets_and_reacquire() {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.unwrap();
+            let scratch = Scratch(std::env::temp_dir().join(format!("clip-audio-probe-{}", std::process::id())));
+            std::fs::create_dir(&scratch.0).unwrap();
+            let source = scratch.0.join("generated.mp4");
+            seed(&source);
+            let normal_dir = scratch.0.join("normal");
+            let probe_dir = scratch.0.join("probe");
+            let production_dir = scratch.0.join("production");
+            std::fs::create_dir(&production_dir).unwrap();
+            std::fs::create_dir(&normal_dir).unwrap();
+            std::fs::create_dir(&probe_dir).unwrap();
+            let unrelated = probe_dir.join("unrelated.wav");
+            std::fs::write(&unrelated, b"not ours").unwrap();
+
+            let (normal, baseline) = measure(&source, &normal_dir, None);
+            let normal = normal.unwrap();
+            assert_same(&tracks(&source, &production_dir).unwrap(), &normal);
+            assert_eq!((&*normal[0].name, &*normal[1].name), ("low", "high"));
+            assert!(std::fs::read(&normal[0].path).unwrap() != std::fs::read(&normal[1].path).unwrap());
+
+            // Cancel during the first track, after enough data was decoded to
+            // enter the WAV writer's batch path. Do not retain unfinished WAVs.
+            let (stopped, cancelled) = measure(&source, &probe_dir, Some(2 * BATCH));
+            assert_eq!(stopped.err().as_deref(), Some("probe cancelled"));
+            assert!(cancelled.pcm >= 2 * BATCH && cancelled.pcm < baseline.pcm / 4);
+            assert!(cancelled.packets > 0 && cancelled.packets < baseline.packets / 4);
+            assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
+
+            // The same ownership rule also drops our first, completed lane
+            // when cancellation happens while decoding the second.
+            let (stopped, late) = measure(&source, &probe_dir, Some(baseline.first_lane + 2 * BATCH));
+            assert_eq!(stopped.err().as_deref(), Some("probe cancelled"));
+            assert_eq!(late.first_lane, baseline.first_lane);
+            assert!(late.pcm >= baseline.first_lane + 2 * BATCH && late.pcm < baseline.pcm);
+            assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
+
+            // Reopen immediately with the same cache names; no production
+            // behavior is changed, and the full no-stop decode must be exact.
+            let (again, reopened) = measure(&source, &probe_dir, Some(usize::MAX));
+            assert_same(&normal, &again.unwrap());
+            assert_eq!(reopened.pcm, baseline.pcm);
+            assert_eq!(reopened.packets, baseline.packets);
+            assert_eq!(reopened.first_lane, baseline.first_lane);
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
+
+            // Counts are PCM callbacks after stream ordering, not the
+            // compressed prepass, file I/O, or the user's open/close latency.
+            // Write directly so passing cargo tests expose the fixture counts.
+            writeln!(
+                std::io::stdout().lock(),
+                "editor audio cancellation feasibility: {} -> {} packets; {} -> {} decoded PCM bytes",
+                baseline.packets,
+                cancelled.packets,
+                baseline.pcm,
+                cancelled.pcm
+            )
+            .unwrap();
+        }
+    }
 }
