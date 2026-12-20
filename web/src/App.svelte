@@ -45,6 +45,7 @@
   let area = $state<Area>('home');
   let shelf = $state<Shelf>('games');
   let game = $state<string | null>(null);
+  let gameFrom: 'sidebar' | 'cover' = 'sidebar';
   let editor = $state.raw<EditorVisit | null>(null);
   const opened = $derived(editor?.path ?? null);
   // a whole buffer saved to be cut down, open until it's kept, cut or thrown away
@@ -215,10 +216,11 @@
     quick = false;
   }
 
-  function browse(next: Shelf, app: string | null = null) {
+  function browse(next: Shelf, app: string | null = null, from: typeof gameFrom = 'sidebar') {
     go('library');
     shelf = next;
     game = app;
+    gameFrom = from;
   }
 
   function settle(next: string) {
@@ -226,9 +228,17 @@
     page = next;
   }
 
-  function back() {
-    if (opened) close();
-    else game = null;
+  async function back() {
+    if (opened) return close();
+    if (game === null) return;
+    const launcher = gameFrom === 'cover' ? '.cover' : '.side-game';
+    const target = `${launcher}[data-game="${CSS.escape(game)}"]`;
+    game = null;
+    await tick();
+    // Restore only if focus was lost; Escape may have left it on another control.
+    if (area !== 'library' || shelf !== 'games' || game !== null || opened || document.activeElement !== document.body) return;
+    const control = document.querySelector<HTMLElement>(target) ?? document.querySelector<HTMLInputElement>('main input.search');
+    control?.focus();
   }
 
   // back on the list, the clip that was open keeps the focus
@@ -477,7 +487,7 @@
         {/each}
         {#if listed.length}<h2 class="side-head">Games</h2>{/if}
         {#each listed as g (g.app)}
-          <button class="side-item side-game" aria-current={area === 'library' && game === g.app ? 'page' : undefined} onclick={() => browse('games', g.app)}>
+          <button class="side-item side-game" data-game={g.app} aria-current={area === 'library' && game === g.app ? 'page' : undefined} onclick={() => browse('games', g.app)}>
             <Icon app={g.app} icon={g.icon} size={20} />
             <span class="grow">{g.app}</span><span class="count">{g.clips.length}</span>
           </button>
@@ -578,7 +588,7 @@
         {:else if area === 'home'}
           <Home {clips} {shown} {status} grouped={view.sort === 'newest'} buffer={settings?.buffer ?? 30} onopen={open} onkeys={() => settle('hotkeys')} />
         {:else if game || shelf === 'games'}
-          <Games all={listed} total={clips.length} {shown} app={game} grouped={view.sort === 'newest'} onpick={(app) => browse('games', app)} onopen={open} />
+          <Games all={listed} total={clips.length} {shown} app={game} grouped={view.sort === 'newest'} onpick={(app) => browse('games', app, 'cover')} onopen={open} />
         {:else}
           <div class="view">
             {#if shown.length === 0}

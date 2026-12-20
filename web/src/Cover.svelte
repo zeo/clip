@@ -26,7 +26,7 @@
   }
 </script>
 
-<button class="cover" onclick={onopen}>
+<button class="cover" data-game={game.app} onclick={onopen}>
   <span class="cover-art" use:watch>
     {#if cover}
       <canvas use:still={cover}></canvas>
