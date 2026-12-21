@@ -1,0 +1,19 @@
+.sheet { margin: auto; width: min(560px, calc(100vw - 48px)); max-height: calc(100vh - 80px); padding: 0; color: var(--fg-1); background: var(--bg-paper); border: 1px solid #050505; border-radius: 6px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 18px 48px rgba(0, 0, 0, 0.75); }
+.sheet::backdrop { background: rgba(0, 0, 0, 0.55); }
+.sheet-body { padding: 14px 18px 18px; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.sheet-head h2 { font-family: var(--font-myriad); font-size: 18px; color: #f2f2f2; }
+.sheet .side-head { margin: 14px 0 6px; }
+.sheet-rows { border: 1px solid #0a0a0a; border-radius: 4px; overflow: hidden; }
+.sheet-rows div { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 12px; align-items: center; min-height: 30px; padding: 4px 12px; background: var(--row-a); }
+.sheet-rows div:nth-child(even) { background: var(--row-b); }
+.sheet-rows dt { white-space: nowrap; }
+.sheet-rows dd { color: var(--fg-2); }
+.tour .rows { margin-top: 10px; }
+.tour-note { margin-top: 12px; }
+.tour-foot { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
+.tour .form-error { margin-top: 10px; }
+
+@media (forced-colors: active) {
+  .sheet { border: 1px solid CanvasText; }
+}

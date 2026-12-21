@@ -5,6 +5,10 @@
   import Bind from './Bind.svelte';
   import { ACTIONS, PRESETS, at, chord, does, length, bufferCost, quality, resolution, sentence, size, type Corner, type AutoGame, type Disk, type Hotkey, type Mic, type Settings, type Status } from './types';
   import { radios, reduced, say, view, zooms } from './view.svelte';
+  import settingsCss from './settings.css?inline';
+  import { addStyles } from './styles';
+
+  addStyles(settingsCss);
 
   let {
     first,

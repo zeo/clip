@@ -3,6 +3,12 @@
   import { invoke } from './host';
   import Bind from './Bind.svelte';
   import { ACTIONS, bufferCost, does, length, type Mic, type Settings } from './types';
+  import settingsCss from './settings.css?inline';
+  import sheetCss from './sheet.css?inline';
+  import { addStyles } from './styles';
+
+  addStyles(settingsCss);
+  addStyles(sheetCss);
 
   let { ondone }: { ondone: () => void } = $props();
   const buffers = [15, 30, 60, 120, 300, 600, 1800, 3600, 7200];

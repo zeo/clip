@@ -9,6 +9,10 @@
   import { unloadVideo } from './stills';
   import { at, clock, day, size, title, trimBounds, trimGaps, type Clip, type Track } from './types';
   import { discard, radios, say, star, view } from './view.svelte';
+  import theaterCss from './theater.css?inline';
+  import { addStyles } from './styles';
+
+  addStyles(theaterCss);
 
   let {
     clip,

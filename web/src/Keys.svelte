@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { chord, does, short, type Hotkey } from './types';
+  import sheetCss from './sheet.css?inline';
+  import { addStyles } from './styles';
+
+  addStyles(sheetCss);
 
   let { hotkeys, buffer, onclose }: { hotkeys: Hotkey[]; buffer: number; onclose: () => void } = $props();
   let sheet = $state<HTMLDialogElement>();

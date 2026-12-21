@@ -5,6 +5,10 @@
   import { canvasStills } from './stills';
   import { at, day, size, title, type Clip } from './types';
   import { discard, say, star } from './view.svelte';
+  import theaterCss from './theater.css?inline';
+  import { addStyles } from './styles';
+
+  addStyles(theaterCss);
 
   let { clip, prev, next, onopen, onclose }: { clip: Clip; prev?: Clip; next?: Clip; onopen: (clip: Clip) => void; onclose: () => void } = $props();
   let picture = $state<{ width: number; height: number } | null>(null);
