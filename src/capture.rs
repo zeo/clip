@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -513,6 +513,26 @@ fn still(frame: &ID3D11Texture2D, content: (u32, u32), white: f32) -> Result<Sti
     }
 }
 
+/// the monitor last read, with a factory that dxgi calls stale once any display changes, so the capture
+/// thread doesn't list every adapter and output again to find the same state
+#[derive(Default)]
+struct Watch(Option<(HMONITOR, IDXGIFactory1)>);
+
+impl Watch {
+    /// `monitor`'s state when it may have changed since the last read, or in any case with `again`
+    fn read(&mut self, monitor: HMONITOR, again: bool) -> Option<Display> {
+        let current =
+            |(at, factory): &(HMONITOR, IDXGIFactory1)| *at == monitor && unsafe { factory.IsCurrent() }.as_bool();
+        if !self.0.as_ref().is_some_and(current) {
+            // made before the read, so a change during it is caught by the next one
+            self.0 = unsafe { CreateDXGIFactory1() }.ok().map(|factory| (monitor, factory));
+        } else if !again {
+            return None;
+        }
+        hdr::display(monitor).inspect_err(|_| self.0 = None).ok()
+    }
+}
+
 /// Captures `target` into `ring` at a constant frame rate until `stop` is set, handing a copy of
 /// the next frame to whoever waits in `shots`.
 #[allow(clippy::too_many_arguments)] // the capture thread owns the first four and `keep`, the rest are shared with the session
@@ -540,6 +560,7 @@ pub fn record(
     let mut held = None;
     let mut last = None;
     let mut stalled: Option<Instant> = None;
+    let mut watch = Watch::default();
     while !stop.load(Ordering::Relaxed) {
         // wake half a slot late so every frame drawn nearer this slot than the next has arrived
         let due = started + period * tick as u32 + period / 2;
@@ -552,8 +573,10 @@ pub fn record(
         // switching hdr stalls capture and the frames change a moment later, so for a second after a stall
         // watch every tick
         let after_stall = stalled.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        if after_stall || tick.is_multiple_of(format.fps as u64) {
-            if let Ok(now) = hdr::display(source.target.monitor()) {
+        let second = tick.is_multiple_of(format.fps as u64);
+        if after_stall || second {
+            // dxgi doesn't notice the slider, which only matters in hdr
+            if let Some(now) = watch.read(source.target.monitor(), second && pipeline.display.hdr) {
                 if now != pipeline.display {
                     source.follow(now.hdr);
                     pipeline.follow(now);
@@ -673,6 +696,21 @@ mod tests {
                 assert_eq!(*pixel, [level(!bits), level(bits.reverse_bits()), level(bits), 255]);
             }
         }
+    }
+
+    #[test]
+    fn a_display_is_read_again_only_after_a_change_or_when_asked() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let Ok(display) = hdr::display(monitor) else { return };
+        let mut watch = Watch::default();
+        assert_eq!(watch.read(monitor, false), Some(display));
+        assert_eq!(watch.read(monitor, false), None);
+        assert_eq!(watch.read(monitor, true), Some(display));
+        // a monitor that can't be read leaves nothing to compare the next one with
+        assert_eq!(watch.read(HMONITOR::default(), false), None);
+        assert_eq!(watch.read(monitor, false), Some(display));
     }
 
     #[test]
