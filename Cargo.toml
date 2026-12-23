@@ -64,7 +64,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
-hdrkit = { git = "https://github.com/zeo/hdrkit", rev = "caac5aa0a83ac4e0e6f58729189d29022ad26564" }
+hdrkit = { git = "https://github.com/zeo/hdrkit", rev = "0bddc061f955591ffc1cc98988974e1bad4456c7" }
 # the implement macro expands to windows_core paths
 windows-core = "0.62.2"
 ceri = { git = "https://github.com/zeo/ceri", tag = "v0.1.16" }

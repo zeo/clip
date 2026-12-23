@@ -653,9 +653,10 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 [[package]]
 name = "hdrkit"
 version = "0.1.0"
-source = "git+https://github.com/zeo/hdrkit?rev=caac5aa0a83ac4e0e6f58729189d29022ad26564#caac5aa0a83ac4e0e6f58729189d29022ad26564"
+source = "git+https://github.com/zeo/hdrkit?rev=0bddc061f955591ffc1cc98988974e1bad4456c7#0bddc061f955591ffc1cc98988974e1bad4456c7"
 dependencies = [
  "windows",
+ "windows-link",
 ]
 
 [[package]]
