@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -8,6 +12,10 @@ use std::time::UNIX_EPOCH;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    FileFullDirectoryInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO,
+};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
 };
@@ -273,9 +281,58 @@ fn folder_name(dir: &Path) -> String {
 
 /// Every clip and image in `folder` and its app folders, then in each of `sources` that clip only
 /// reads, newest first and grouped into sessions. A file in a source that the clips folder has a copy
-/// of, by name and size, shows once. The same pass drops obsolete cached stills.
-pub fn list_and_prune(folder: &Path, sources: &[PathBuf], marks: &Mutex<Marks>, thumbs: &Path) -> Vec<Clip> {
-    list_with(folder, sources, marks, thumbs, crate::save::probe)
+/// of, by name and size, shows once. The same pass drops obsolete cached stills. Only videos that aren't
+/// in `videos` as they are now get opened, and it's left with the ones listed.
+pub fn list_and_prune(
+    folder: &Path,
+    sources: &[PathBuf],
+    marks: &Mutex<Marks>,
+    thumbs: &Path,
+    videos: &Mutex<Videos>,
+) -> Vec<Clip> {
+    list_with(folder, sources, marks, thumbs, videos, crate::save::probe)
+}
+
+/// what the last listing read from inside each video, by a hash of its path, size and times
+pub type Videos = HashMap<u64, Video>;
+
+#[derive(Clone, Copy)]
+pub struct Video {
+    seconds: f64,
+    fps: f64,
+    hdr: bool,
+}
+
+/// when each video in `dir` last changed in any way, which a program that sets the modified time back
+/// after a write leaves alone. empty on drives that don't report it
+fn changes(dir: &Path) -> HashMap<OsString, i64> {
+    let mut found = HashMap::new();
+    let mut open = std::fs::OpenOptions::new();
+    let Ok(dir) = open.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir) else { return found };
+    let mut buffer = vec![0u64; 4096];
+    let size = size_of_val(buffer.as_slice()) as u32;
+    let handle = HANDLE(dir.as_raw_handle());
+    while unsafe { GetFileInformationByHandleEx(handle, FileFullDirectoryInfo, buffer.as_mut_ptr().cast(), size) }
+        .is_ok()
+    {
+        let mut at = buffer.as_ptr().cast::<u8>();
+        loop {
+            let entry = at.cast::<FILE_FULL_DIR_INFO>();
+            let (next, changed, name) = unsafe {
+                let name = (&raw const (*entry).FileName).cast::<u16>();
+                let name = std::slice::from_raw_parts(name, (*entry).FileNameLength as usize / 2);
+                ((*entry).NextEntryOffset, (*entry).ChangeTime, OsString::from_wide(name))
+            };
+            if changed != 0 && kind(Path::new(&name)) == Some(Kind::Clip) {
+                found.insert(name, changed);
+            }
+            if next == 0 {
+                break;
+            }
+            at = unsafe { at.add(next as usize) };
+        }
+    }
+    found
 }
 
 fn list_with(
@@ -283,20 +340,13 @@ fn list_with(
     sources: &[PathBuf],
     marks: &Mutex<Marks>,
     thumbs: &Path,
-    mut probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
+    videos: &Mutex<Videos>,
+    probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
 ) -> Vec<Clip> {
     // Snapshot ownership-sensitive file metadata, stars and marks together. Release
     // the lock before opening videos, so saves and star edits needn't wait on them.
     let mut clips = inventory(folder, sources, &marks.lock().expect("marks poisoned"), true);
-    for clip in &mut clips {
-        if clip.kind == Kind::Clip {
-            if let Ok(info) = probe(&clip.path) {
-                clip.seconds = info.seconds;
-                clip.fps = info.fps;
-                clip.hdr = info.mastering.is_some();
-            }
-        }
-    }
+    read_videos(&mut clips, videos, probe);
     refresh_thumbs(thumbs, &mut clips);
     newest_first(&mut clips);
     assign_sessions_and_icons(&mut clips, |app| {
@@ -304,6 +354,35 @@ fn list_with(
         path.is_file().then(|| Arc::new(path))
     });
     clips
+}
+
+/// fills in what only the videos themselves say, from the last listing where a file hasn't changed
+fn read_videos(
+    clips: &mut [Clip],
+    videos: &Mutex<Videos>,
+    mut probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
+) {
+    let known = std::mem::take(&mut *videos.lock().expect("videos poisoned"));
+    let mut listed = Videos::with_capacity(known.len());
+    let mut folders = HashMap::new();
+    for clip in clips.iter_mut().filter(|clip| clip.kind == Kind::Clip) {
+        // read before the video, so one that changes in between is opened again next time
+        let key = clip.path.parent().zip(clip.path.file_name()).and_then(|(dir, name)| {
+            let changed = folders.entry(dir.to_owned()).or_insert_with(|| changes(dir)).get(name)?;
+            let mut hash = std::hash::DefaultHasher::new();
+            (&clip.path, clip.modified, clip.bytes, changed).hash(&mut hash);
+            Some(hash.finish())
+        });
+        let video = key.and_then(|key| known.get(&key).copied()).or_else(|| {
+            let info = probe(&clip.path).ok()?;
+            Some(Video { seconds: info.seconds, fps: info.fps, hdr: info.mastering.is_some() })
+        });
+        if let Some(video) = video {
+            (clip.seconds, clip.fps, clip.hdr) = (video.seconds, video.fps, video.hdr);
+            listed.extend(key.map(|key| (key, video)));
+        }
+    }
+    *videos.lock().expect("videos poisoned") = listed;
 }
 
 /// Cleanup uses the same files, metadata and newest-first ordering as the library, but
@@ -858,7 +937,7 @@ mod tests {
         }
         let marks = Mutex::new(Marks::default());
         let thumbs = folder.join("thumbs");
-        let shown = list_with(&folder, &[], &marks, &thumbs, |_| {
+        let shown = list_with(&folder, &[], &marks, &thumbs, &Mutex::default(), |_| {
             let mut edit = marks.try_lock().expect("probe blocked a mark edit");
             for path in &paths {
                 edit.star(&folder, path, true);
@@ -868,9 +947,59 @@ mod tests {
         });
         assert_eq!(shown.len(), 2);
         assert!(shown.iter().all(|c| !c.starred && c.marks.is_empty() && c.seconds == 2.0 && c.fps == 60.0));
-        let next = list_and_prune(&folder, &[], &marks, &thumbs);
+        let next = list_and_prune(&folder, &[], &marks, &thumbs, &Mutex::default());
         assert_eq!(next.len(), 2);
         assert!(next.iter().all(|c| c.starred && c.marks == [1.0] && c.seconds == 0.0));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn listing_again_opens_only_videos_that_changed() {
+        let folder = std::env::temp_dir().join(format!("clip-videos-{}", std::process::id()));
+        let game = folder.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        let (kept, edited, broken) = (game.join("kept.mp4"), folder.join("edited.MP4"), game.join("broken.mp4"));
+        for path in [&kept, &edited, &game.join("shot.png")] {
+            std::fs::write(path, b"1").unwrap();
+        }
+        std::fs::write(&broken, b"x").unwrap();
+        let (videos, thumbs) = (Mutex::default(), folder.join("thumbs"));
+        // the videos opened, and the length each listed one has
+        let list = || {
+            let mut opened = Vec::new();
+            let clips = list_with(&folder, &[], &Mutex::default(), &thumbs, &videos, |path| {
+                opened.push(path.to_owned());
+                let seconds = std::fs::read_to_string(path)?.parse().map_err(std::io::Error::other)?;
+                Ok(crate::save::Probe { seconds, fps: 60.0, tracks: Vec::new(), mastering: None })
+            });
+            opened.sort();
+            let length = |path: &Path| clips.iter().find(|clip| clip.path == path).map(|clip| clip.seconds);
+            (opened, [length(&kept), length(&edited), length(&broken)])
+        };
+        assert_eq!(list(), (vec![broken.clone(), kept.clone(), edited.clone()], [Some(1.0), Some(1.0), Some(0.0)]));
+        // one that couldn't be read is tried again
+        assert_eq!(list(), (vec![broken.clone()], [Some(1.0), Some(1.0), Some(0.0)]));
+        std::fs::remove_file(&broken).unwrap();
+
+        // the same name, size and modified time with something else inside, written in place and moved over
+        let modified = std::fs::metadata(&edited).and_then(|meta| meta.modified()).unwrap();
+        for (path, text, length) in [(&edited, "2", 2.0), (&game.join("new.mp4.part"), "3", 3.0)] {
+            // past the clock tick files get their times from
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut file = std::fs::File::options().write(true).create(true).truncate(false).open(path).unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
+            if path != &edited {
+                std::fs::rename(path, &edited).unwrap();
+            }
+            assert_eq!(list(), (vec![edited.clone()], [Some(1.0), Some(length), None]));
+            assert_eq!(list().0, Vec::<PathBuf>::new());
+        }
+
+        std::fs::remove_file(&edited).unwrap();
+        assert_eq!(list(), (Vec::new(), [Some(1.0), None, None]));
+        assert_eq!(videos.lock().unwrap().len(), 1, "a deleted video isn't kept");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -898,7 +1027,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let shot = folder.join("frame.png");
         std::fs::write(&shot, b"old").unwrap();
-        let read = || list_and_prune(&folder, &[], &Mutex::new(Marks::default()), &thumbs);
+        let read = || list_and_prune(&folder, &[], &Mutex::default(), &thumbs, &Mutex::default());
         let old = read().pop().unwrap();
         assert!(old.thumb.is_none());
         std::fs::create_dir(&thumbs).unwrap();
@@ -947,7 +1076,7 @@ mod tests {
 
         let check = |present| {
             let shown =
-                list_and_prune(&folder, std::slice::from_ref(&external), &Mutex::new(Marks::default()), &thumbs);
+                list_and_prune(&folder, std::slice::from_ref(&external), &Mutex::default(), &thumbs, &Mutex::default());
             assert_eq!(shown.len(), 8);
             let shared = shown.iter().find_map(|clip| clip.icon.as_ref());
             for item in &shown {
@@ -1020,7 +1149,7 @@ mod tests {
         std::fs::write(game.join(format!("live.mp4{PART}")), b"open").unwrap();
 
         let locked = Mutex::new(marks);
-        let shown = list_and_prune(&folder, &[], &locked, &thumbs);
+        let shown = list_and_prune(&folder, &[], &locked, &thumbs, &Mutex::default());
         let marks = locked.into_inner().unwrap();
         let mut cleanup = inventory(&folder, &[], &marks, false);
         newest_first(&mut cleanup);
@@ -1244,7 +1373,7 @@ mod tests {
         write(medal.join("notes.txt"), b"4");
         let thumbs = root.join("thumbs");
         let listed = |sources: &[PathBuf]| {
-            let mut names: Vec<_> = list_and_prune(&folder, sources, &Mutex::new(Marks::default()), &thumbs)
+            let mut names: Vec<_> = list_and_prune(&folder, sources, &Mutex::default(), &thumbs, &Mutex::default())
                 .into_iter()
                 .map(|clip| (clip.name, clip.app, clip.source, clip.kind))
                 .collect();

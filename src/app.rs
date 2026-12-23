@@ -264,6 +264,7 @@ struct Shared {
     file: PathBuf,
     marks: Arc<Mutex<Marks>>,
     marks_file: PathBuf,
+    videos: Mutex<library::Videos>,
     /// stills and decoded audio for the window, safe to lose
     cache: PathBuf,
     /// the run value that starts clip with windows
@@ -540,6 +541,7 @@ fn start_up(app: &AppHandle, name: &str, identifier: &str, restarted: bool) -> R
         file,
         marks,
         marks_file,
+        videos: Mutex::default(),
         cache,
         login: name.into(),
         identifier: identifier.into(),
@@ -1791,7 +1793,7 @@ fn clips(shared: &Shared) -> Vec<Clip> {
         (settings.folder.clone(), settings.sources.clone())
     };
     let thumbs = shared.cache.join("thumbs");
-    let clips = library::list_and_prune(&folder, &sources, &shared.marks, &thumbs);
+    let clips = library::list_and_prune(&folder, &sources, &shared.marks, &thumbs, &shared.videos);
     // a folder that's away for a moment lists nothing, which mustn't drop every game's art
     if folder.is_dir() {
         let live = shared.status.lock().expect("status poisoned").app.clone();
