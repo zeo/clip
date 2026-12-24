@@ -33,7 +33,12 @@
     ['Marks', null]
   ];
 
-  const rows = $derived(libraryRows(listed, grouped));
+  let drawn: Clip[][] = [];
+  const rows = $derived.by(() => {
+    const next = libraryRows(listed, grouped, drawn);
+    drawn = next.sessions;
+    return next;
+  });
   const sessions = $derived(rows.sessions);
   const clips = $derived(rows.clips);
   const picked = $derived(selected.size ? clips.filter((clip) => selected.has(clip.path)) : []);

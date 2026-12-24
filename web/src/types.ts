@@ -387,6 +387,35 @@ export function shelfCounts(clips: readonly Clip[]): Record<Query['show'], numbe
   return counts;
 }
 
+// every listing brings a new object per clip, and a card redraws when its object is new, so
+// keep the objects on show that read the same, and the list itself when all of them do. labels
+// name the day and a shelf holds the last 7 days, so a clip crossing either counts as a change
+export function libraryUpdate() {
+  let today = 0;
+  let week = 0;
+  return (shown: readonly Clip[], listed: readonly Clip[]): readonly Clip[] => {
+    const [day, from] = [today, week];
+    ({ today, week } = shelfStarts());
+    if (day !== today || !listed.length) return listed;
+    const fields = (Object.keys(listed[0]) as (keyof Clip)[]).filter((field) => field !== 'marks' && field !== 'session');
+    const known = new Map(shown.map((clip) => [clip.path, clip]));
+    let same = shown.length === listed.length;
+    const kept = listed.map((clip, i) => {
+      const was = known.get(clip.path);
+      if (!was || String(was.marks) !== String(clip.marks) || fields.some((field) => was[field] !== clip[field])) {
+        same = false;
+        return clip;
+      }
+      const { modified, session } = clip;
+      if (was !== shown[i] || was.session !== session || modified >= from !== modified >= week) same = false;
+      // sessions are numbered from the newest, so a new one renumbers all the others
+      was.session = session;
+      return was;
+    });
+    return same ? shown : kept;
+  };
+}
+
 function matcher(words: string): (clip: Clip) => boolean {
   // A phrase with a space can cross field boundaries; preserve the full search
   // in that case, including its locale-sensitive displayed recording time.

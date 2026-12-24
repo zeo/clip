@@ -42,7 +42,8 @@ export function editorNeighbors<T extends { path: string }>(siblings: readonly s
 // Keep keyboard ranges and editor siblings in display order. A normal newest-first
 // snapshot already has each session together, and ungrouped shelves use list order
 // directly. Only interleaved sessions need a second array of clip references.
-export function libraryRows<T extends { session: number }>(listed: T[], grouped: boolean) {
+// a session that holds the same clips as in `before` keeps its array, so it isn't redrawn
+export function libraryRows<T extends { session: number }>(listed: T[], grouped: boolean, before: readonly T[][] = []) {
   if (!grouped || listed.length < 2) return { sessions: listed.length ? [listed] : [], clips: listed };
   const groups = new Map<number, T[]>();
   let previous: T[] | undefined;
@@ -58,7 +59,11 @@ export function libraryRows<T extends { session: number }>(listed: T[], grouped:
     }
     previous = group;
   }
-  const sessions = [...groups.values()];
+  const drawn = new Map(before.map((session) => [session[0], session]));
+  const sessions = Array.from(groups.values(), (session) => {
+    const was = drawn.get(session[0]);
+    return was?.length === session.length && was.every((clip, i) => clip === session[i]) ? was : session;
+  });
   if (ordered) return { sessions, clips: listed };
   const clips = new Array<T>(listed.length);
   let at = 0;

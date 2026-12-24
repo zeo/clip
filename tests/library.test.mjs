@@ -14,7 +14,7 @@ const hooks = registerHooks({
     return specifier === './view.svelte' ? { shortCircuit: true, url: 'data:text/javascript,export const keys={}' } : next(specifier, context);
   }
 });
-const { afterRemoval, choose, day, games, librarySearch, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
+const { afterRemoval, choose, day, games, librarySearch, libraryUpdate, recentSummary, reconcile, recordingStorage, shelfCounts, size, title, trimBounds, trimGaps, withEdits } = await import('../web/src/types.ts');
 const { bitmap, saveCapturedImage } = await import('../web/src/pictures.ts');
 hooks.deregister();
 
@@ -121,6 +121,18 @@ test('Library session rows keep displayed order for ranges and editor siblings',
       if (result.clips.every((clip, i) => clip === listed[i])) assert.equal(result.clips, listed);
     }
   }
+});
+
+test('Sessions that hold the same clips keep their rows', () => {
+  const [a, b, c, d] = [[1, 'a'], [1, 'b'], [0, 'c'], [2, 'd']].map(([session, path]) => ({ session, path }));
+  const before = libraryRows([c, a, b, d], true).sessions;
+  const starred = { ...b, starred: true };
+  const after = libraryRows([c, a, starred, d], true, before).sessions;
+  assert.deepEqual(after, [[c], [a, starred], [d]]);
+  assert.deepEqual(after.map((session, i) => session === before[i]), [true, false, true]);
+  const shorter = libraryRows([a, d], true, before).sessions;
+  assert.deepEqual(shorter, [[a], [d]]);
+  assert.equal(shorter[1], before[2]);
 });
 
 function pendingEditorMove() {
@@ -920,6 +932,65 @@ test('Sidebar counts match unsearched shelves at local midnight and the rolling 
   }
   t.mock.timers.tick(1);
   assert.equal(shelfCounts(clips).week, 3);
+});
+
+test('A listing keeps the clips that read the same and the list when nothing changed', (t) => {
+  const now = new Date(2026, 5, 10, 12).getTime();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const listing = (edit = {}) => ['a', 'b', 'c', 'd'].map((path, i) => ({
+    path, kind: 'clip', source: null, app: 'Game', name: path, bytes: 1, modified: now - (i >> 1) * 1000,
+    seconds: 1, fps: 60, hdr: false, starred: false, marks: [1.5], session: i, thumb: null, icon: null, ...edit[path]
+  }));
+  const kept = (next, shown) => next.map((clip) => shown.includes(clip));
+  const update = libraryUpdate();
+  const first = update([], listing());
+  assert.equal(update(first, listing()), first);
+  for (const edit of [{ starred: true }, { marks: [1.5, 2] }, { marks: [] }, { bytes: 2 }, { thumb: 'still' }, { icon: 'icon' }, { app: 'Other' }]) {
+    const items = listing({ a: edit });
+    const next = update(first, items);
+    assert.deepEqual(next, items);
+    assert.deepEqual(kept(next, first), [false, true, true, true]);
+  }
+
+  const added = [{ ...first[0], path: 'new', modified: now + 1 }, ...listing().map((clip) => ({ ...clip, session: clip.session + 1 }))];
+  const grown = update(first, structuredClone(added));
+  assert.deepEqual(grown, added);
+  assert.deepEqual(kept(grown, first), [false, true, true, true, true]);
+  const fewer = update(grown, listing().filter((clip) => clip.path !== 'a'));
+  assert.deepEqual(fewer, listing().filter((clip) => clip.path !== 'a'));
+  assert.equal(fewer[2], first[3]);
+
+  // with b gone from the middle of a session, what's left of it comes apart
+  const joined = [0, 0, 0, 1].map((session, i) => ({ ...listing()[i], session }));
+  const hidden = withEdits(update([], joined), new Set(['b']), new Map());
+  const apart = [0, 1, 2].map((session, i) => ({ ...hidden[i], session }));
+  const split = update(hidden, structuredClone(apart));
+  assert.deepEqual(split, apart);
+  assert.notEqual(split, hidden);
+
+  const pending = withEdits(update([], listing()), new Set(), new Map([['b', true]]));
+  assert.equal(update(pending, listing({ b: { starred: true } })), pending);
+  assert.deepEqual(update(pending, listing()), listing());
+  assert.deepEqual(update(first, []), []);
+});
+
+test('A listing on another day or past the 7 day shelf starts the labels and counts over', (t) => {
+  const now = new Date(2026, 5, 10, 12).getTime();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const listing = () => [clip('new', now), clip('old', now - 7 * 864e5)].map((clip) => ({ ...clip, path: clip.name }));
+  const update = libraryUpdate();
+  const first = update([], listing());
+  assert.equal(update(first, listing()), first);
+  t.mock.timers.tick(1);
+  const week = update(first, listing());
+  assert.notEqual(week, first);
+  assert.deepEqual(week.map((clip, i) => clip === first[i]), [true, true]);
+  assert.equal(update(week, listing()), week);
+  t.mock.timers.setTime(now);
+  assert.notEqual(update(week, listing()), week);
+  t.mock.timers.setTime(now + 864e5);
+  const tomorrow = listing();
+  assert.equal(update(week, tomorrow), tomorrow);
 });
 
 test('Counting shelves visits each timestamp once', () => {

@@ -11,7 +11,7 @@
   import { refreshReader } from './refresh';
   import Icon from './Icon.svelte';
   import { canvasStills } from './stills';
-  import { chord, does, games, GB, length, librarySearch, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
+  import { chord, does, games, GB, length, librarySearch, libraryUpdate, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
   import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
@@ -140,13 +140,14 @@
     appWindow.setZoom(view.zoom / 100);
   });
 
+  const updated = libraryUpdate();
   const refreshClips = refreshReader(
     async () => {
       const folder = settings?.folder ?? null;
       return { folder, items: await invoke<Clip[]>('clips') };
     },
     ({ folder, items }) => {
-      found = items;
+      found = updated(clips, items);
       storageFolder = folder === settings?.folder ? folder : null;
       loaded = true;
       libraryError = '';
