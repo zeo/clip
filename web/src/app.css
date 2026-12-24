@@ -262,6 +262,8 @@ input[type="range"]:focus-visible { outline-offset: 2px; }
 .on .dot { background: radial-gradient(circle at 50% 30%, #ff8a80, #d42d20 60%, #8c140b); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 0 6px rgba(255, 70, 50, 0.55); animation: breathe 2.4s ease-in-out infinite; }
 .err .dot { background: radial-gradient(circle at 50% 30%, #ffd27a, #c88a14); }
 .err { color: var(--bad); }
+/* a running animation wakes the window for every frame of the display, even while it's minimized */
+.resting .dot { animation: none; }
 @keyframes breathe { 50% { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6), 0 0 2px rgba(255, 70, 50, 0.2); } }
 .bar-actions { display: flex; align-items: center; gap: 8px; padding: 0 12px; }
 .bar-actions .default { min-width: 92px; }

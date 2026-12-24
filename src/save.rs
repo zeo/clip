@@ -1275,7 +1275,7 @@ fn frame_rate(trak: &[u8]) -> Option<f64> {
     let mdhd = child(trak, &[b"mdia", b"mdhd"])?;
     let scale = u32_at(mdhd, if mdhd.first()? == &1 { 20 } else { 12 })?;
     let delta = u32_at(child(trak, &[b"mdia", b"minf", b"stbl", b"stts"])?, 12)?;
-    (delta > 0.0).then(|| scale / delta)
+    (delta > 0.0).then_some(scale / delta)
 }
 
 /// The inverse of `mdcv` and `clli`.

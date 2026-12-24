@@ -182,6 +182,18 @@
     await Promise.all([refreshClips(), refreshSettings()]);
   }
 
+  // clips saved while the window is hidden, as in a game, are read in once it shows again
+  let behind = false;
+  function changed() {
+    if (hidden) behind = true;
+    else refresh();
+  }
+  $effect(() => {
+    if (hidden || !behind) return;
+    behind = false;
+    refresh();
+  });
+
   function moved(visit: EditorVisit, to: string) {
     return followEditorMove(visit, refreshClips, () => editor, () => {
       siblings = siblings.map((path) => (path === visit.path ? to : path));
@@ -198,14 +210,18 @@
     sized();
     const stops = [
       listen<Status>('status', (e) => (status = e.payload)),
-      listen('clips', refresh),
+      listen('clips', changed),
       listen<[string, boolean]>('saved', (e) => say(...e.payload)),
       listen<string>('rewind', (e) => {
         go('library');
         rewound = e.payload;
         editor = { path: rewound };
       }),
-      win.onResized(sized)
+      win.onResized((size) => {
+        // document.hidden stays false for a minimized window on windows
+        hidden = size.minimized || document.hidden;
+        sized();
+      })
     ];
     return () => stops.forEach((stop) => stop.then((f) => f()));
   });
@@ -333,7 +349,7 @@
   }
 </script>
 
-<div class="shell">
+<div class="shell" class:resting={hidden}>
   <header class="bar">
     <span class="glyph" data-drag-region>
       <img src={appIcon} alt="" draggable="false" />
