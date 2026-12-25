@@ -57,6 +57,9 @@ export function say(text: string, bad = false, undo?: () => void) {
   setTimeout(() => drop(id), bad || undo ? 8000 : 4000);
 }
 
+// the clip the editor is closing on, whose card is to be there for the focus
+export const closed: { path: string | null } = { path: null };
+
 // clips waiting out their undo, hidden until the recycle bin has them or they come back
 export const gone = new SvelteSet<string>();
 

@@ -77,60 +77,6 @@ export function previewSession<T extends { path: string }>(sessions: readonly (r
   return sessions.findIndex((session) => session.some((clip) => clip.path === path));
 }
 
-// Follow the rows as drawn, including across sessions with shorter last rows.
-export function verticalCard(from: HTMLElement, cards: ArrayLike<HTMLElement>, dir: 1 | -1, far = 0, index = -1): HTMLElement {
-  const ordered = index >= 0 && cards[index] === from;
-  const step = ordered ? dir : 1;
-  let i = ordered ? index + step : 0;
-  return closestRow(from, () => {
-    const card = i >= 0 && i < cards.length ? cards[i] : undefined;
-    i += step;
-    return card;
-  }, dir, far, ordered);
-}
-
-// Each row's cards are siblings; a session boundary only needs a lookup within
-// the adjacent session. Don't materialize every card in the library per key.
-export function verticalGridCard(from: HTMLElement, dir: 1 | -1, far = 0): HTMLElement {
-  const sibling = dir === 1 ? 'nextElementSibling' : 'previousElementSibling';
-  const edge = dir === 1 ? 'firstElementChild' : 'lastElementChild';
-  let card: HTMLElement = from;
-  return closestRow(from, () => {
-    const neighbor = card[sibling];
-    if (neighbor) return (card = neighbor as HTMLElement);
-    for (let session = card.parentElement?.parentElement?.[sibling]; session; session = session[sibling]) {
-      const item = session.querySelector('.grid')?.[edge];
-      if (item) return (card = item as HTMLElement);
-    }
-    return undefined;
-  }, dir, far, true);
-}
-
-function closestRow(from: HTMLElement, next: () => HTMLElement | undefined, dir: 1 | -1, far: number, ordered: boolean) {
-  const here = from.getBoundingClientRect();
-  let target: HTMLElement | undefined;
-  let row = 0;
-  let gap = 0;
-  for (let card = next(); card; card = next()) {
-    if (card === from) continue;
-    const rect = card.getBoundingClientRect();
-    const distance = dir * (Math.round(rect.top) - here.top);
-    if (distance <= 1) continue;
-    if (ordered && target && row >= far && distance > row) break;
-
-    // Page keys take the first row at least a page away, or the farthest row if none reaches it.
-    const betterRow = row < far ? distance > row : distance >= far && distance < row;
-    const x = Math.abs(rect.left - here.left);
-    // When walking up, an equal horizontal gap found later comes first in DOM order.
-    if (!target || betterRow || (distance === row && (x < gap || (ordered && dir < 0 && x === gap)))) {
-      target = card;
-      row = distance;
-      gap = x;
-    }
-  }
-  return target ?? from;
-}
-
 // A redrawn Shift range owns only what it added, not pre-existing picks.
 // Keep the overlap selected so each step only notifies the cards that changed.
 export function pickRange(

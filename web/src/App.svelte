@@ -12,7 +12,7 @@
   import Icon from './Icon.svelte';
   import { canvasStills } from './stills';
   import { chord, does, games, GB, length, librarySearch, libraryUpdate, quality, reconcile, recordingStorage, sentence, shelfCounts, short, size, withEdits, type Clip, type Disk, type Mic, type Query, type Settings, type Status } from './types';
-  import { cards, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
+  import { cards, closed, gone, radios, say, stars, toasts, view, zooms } from './view.svelte';
 
   type Area = 'home' | 'library' | 'settings';
   type Shelf = Query['show'] | 'games';
@@ -261,8 +261,10 @@
   // back on the list, the clip that was open keeps the focus
   async function close() {
     const was = opened;
+    closed.path = was;
     editor = null;
     await tick();
+    closed.path = null;
     if (was) document.querySelector<HTMLElement>(`.view [data-path="${CSS.escape(was)}"]`)?.focus();
   }
 

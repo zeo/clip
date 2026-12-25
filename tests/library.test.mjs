@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { editorNeighbors, followEditorMove, libraryRows, pickRange, previewSession, rangePicker, verticalCard, verticalGridCard } from '../web/src/navigation.ts';
+import { editorNeighbors, followEditorMove, libraryRows, pickRange, previewSession, rangePicker } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh, refreshReader } from '../web/src/refresh.ts';
+import { leftOut, rowsBetween, verticalStep } from '../web/src/rows.ts';
 import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from '../web/src/players.ts';
 import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill } from '../web/src/stills.ts';
 
@@ -274,16 +275,6 @@ test('Shift selection changes only the moved end and preserves independent picks
   assert.deepEqual(new Set(picked), new Set(['20', '21']));
 });
 
-function card(top, left) {
-  return {
-    reads: 0,
-    getBoundingClientRect() {
-      this.reads++;
-      return { top, left };
-    }
-  };
-}
-
 test('Repeating a long Shift selection only visits a moved edge', () => {
   let reads = 0;
   const rows = Array.from({ length: 10_000 }, (_, i) => ({ get path() { reads++; return String(i); } }));
@@ -332,100 +323,62 @@ test('Fast Shift ranges rebuild after clearing, select-all, deletion or a reorde
   step(3, 5);
 });
 
-test('Vertical navigation chooses the closest card on the next row, not the starting card', () => {
-  const from = card(45.25, 300);
-  const same = card(45.5, 400);
-  const above = card(-78, 300);
-  const left = card(180.25, 0);
-  const right = card(179.75, 150);
-  const below = card(350, 300);
-  const cards = [above, from, same, left, right, below];
-  assert.equal(verticalCard(from, cards, 1), right);
-  assert.deepEqual(cards.map((c) => c.reads), [1, 1, 1, 1, 1, 1]);
-  assert.equal(verticalCard(from, cards, -1), above);
-  assert.equal(verticalCard(above, cards, -1), above);
-  assert.equal(verticalCard(below, cards, 1), below);
-  assert.equal(verticalCard(from, [], 1), from);
-});
-
-test('Page navigation crosses gaps, keeps the first horizontal tie and stops at the last available row', () => {
-  const from = card(10.25, 150);
-  const near = card(210, 150);
-  const first = card(310, 100);
-  const tied = card(310, 200);
-  const last = card(480, 150);
-  const cards = [from, last, first, tied, near];
-  assert.equal(verticalCard(from, cards, 1, 200), first);
-  assert.equal(verticalCard(from, cards, 1, 500), last);
-  assert.equal(verticalCard(last, cards, -1, 270), near);
-  assert.equal(verticalCard(last, cards, -1, 500), from);
-});
-
-test('Ordered navigation stops past the chosen row and preserves the first tie when moving up', () => {
-  const options = Array.from({ length: 2400 }, (_, i) => card(Math.floor(i / 4) * 100 + 0.25, (i % 4) * 100));
-  const index = 1201;
-  const from = options[index];
-  from.getBoundingClientRect = () => ({ top: 30000.25, left: 150 });
-  assert.equal(verticalCard(from, options, -1, 0, index), options[index - 4]);
-  assert.equal(verticalCard(from, options, 1, 250, index), options[index + 12]);
-  assert.ok(options.reduce((n, item) => n + item.reads, 0) < 30);
-  assert.equal(verticalCard(from, options, -1, 0, index + 1), options[index - 4]);
-});
-
-test('Ordered page and row movement matches a full scan across irregular session boundaries', () => {
-  const options = [];
-  let top = 0.25;
-  for (const width of [5, 2, 1, 7, 4, 3, 5, 3, 1]) {
-    for (let i = 0; i < width; i++) options.push(card(top, i * 120));
-    top += width % 2 ? 145.5 : 228.25;
-  }
-  for (const [i, from] of options.entries()) {
-    for (const dir of [-1, 1]) {
-      for (const far of [0, 144, 312, 9999]) {
-        assert.equal(verticalCard(from, options, dir, far, i), verticalCard(from, options, dir, far));
+test('The rows near the viewport and the padding for the others take the height of all of them', () => {
+  for (const count of [1, 3, 4, 5, 23, 24]) {
+    for (const columns of [1, 4]) {
+      for (const gap of [0, 14]) {
+        const rows = { columns, step: 100 + gap, gap, width: 90 };
+        const lines = Math.ceil(count / columns);
+        const height = lines * rows.step - gap;
+        assert.deepEqual(leftOut(count, rows, 0, 0), [height, 0]);
+        assert.deepEqual(leftOut(count, rows, 24, 28), [height, 0], 'rows a session no longer has');
+        for (let from = -900; from < 3000; from += 37) {
+          const to = from + 500;
+          const [first, last] = rowsBetween(count, rows, from, to);
+          const reached = Array.from({ length: count }, (_, i) => i).filter((i) => {
+            const top = Math.floor(i / columns) * rows.step;
+            return top + rows.step > from && top < to;
+          });
+          assert.deepEqual([first, last], reached.length ? [reached[0], reached.at(-1) + 1] : [0, 0]);
+          if (first === last) continue;
+          const [above, below] = leftOut(count, rows, first, last);
+          assert.equal(above, Math.floor(first / columns) * rows.step);
+          assert.equal(above + Math.ceil((last - first) / columns) * rows.step - gap + below, height);
+        }
       }
     }
   }
 });
 
-test('Vertical and page keys walk neighboring grid cards without listing every session', () => {
-  const shape = [5, 2, 1, 7, 0, 4, 3, 5, 1];
-  const rows = [], sections = [];
-  let top = 0.25, lookups = 0;
-  for (const width of shape) {
-    const grid = {};
-    const section = { querySelector(selector) {
-      lookups++;
-      assert.equal(selector, '.grid');
-      return grid;
-    } };
-    grid.parentElement = section;
-    const items = Array.from({ length: width }, (_, i) => Object.assign(card(top + ((i / 3) | 0) * 55, i % 3 * 120), { parentElement: grid }));
-    grid.firstElementChild = items[0] ?? null;
-    grid.lastElementChild = items.at(-1) ?? null;
-    for (const [i, item] of items.entries()) {
-      item.previousElementSibling = items[i - 1] ?? null;
-      item.nextElementSibling = items[i + 1] ?? null;
+test('Vertical and page keys take the closest card of the row they reach, across sessions', () => {
+  const counts = [5, 2, 1, 7, 4, 3, 5, 3, 1];
+  for (const columns of [1, 3, 4]) {
+    const rows = { columns, step: 114, gap: 14, width: 100 };
+    const tops = [];
+    const cards = [];
+    let top = 0.25;
+    for (const [session, count] of counts.entries()) {
+      tops.push(top);
+      for (let i = 0; i < count; i++) cards.push({ top: top + Math.floor(i / columns) * rows.step, left: (i % columns) * rows.step });
+      top += Math.ceil(count / columns) * rows.step + (session % 2 ? 45.5 : 28.25);
     }
-    const last = sections.at(-1);
-    if (last) {
-      last.nextElementSibling = section;
-      section.previousElementSibling = last;
-    }
-    sections.push(section);
-    rows.push(...items);
-    top += width > 3 ? 180 : 123;
-  }
-  for (const [i, from] of rows.entries()) {
-    for (const dir of [-1, 1]) {
-      for (const far of [0, 125, 250, 9999]) {
-        assert.equal(verticalGridCard(from, dir, far), verticalCard(from, rows, dir, far, i));
+    const scan = (from, dir, far) => {
+      const distance = (card) => dir * (Math.round(card.top) - from.top);
+      const beyond = cards.filter((card) => distance(card) > 1);
+      if (!beyond.length) return from;
+      const away = beyond.map(distance).sort((a, b) => a - b);
+      const row = away.find((px) => px >= far) ?? away.at(-1);
+      const line = beyond.filter((card) => distance(card) === row);
+      return line.reduce((best, card) => (Math.abs(card.left - from.left) < Math.abs(best.left - from.left) ? card : best));
+    };
+    for (const [i, from] of cards.entries()) {
+      for (const dir of [-1, 1]) {
+        for (const far of [0, 114, 312, 9999]) {
+          assert.equal(cards[verticalStep(counts, rows, i, dir, far, (session) => tops[session])], scan(from, dir, far));
+        }
       }
     }
   }
-  lookups = 0;
-  assert.equal(verticalGridCard(rows[0], 1), rows[3]);
-  assert.ok(lookups <= 1);
 });
 
 test('A thumbnail retired while reading bytes is not decoded; an active one stays unchanged', async (t) => {

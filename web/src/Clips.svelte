@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { flushSync, untrack } from 'svelte';
   import { invoke, listen } from './host';
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
-  import { libraryRows, previewSession, rangePicker, verticalCard, verticalGridCard } from './navigation';
-  import { watchStill } from './stills';
+  import { libraryRows, previewSession, rangePicker } from './navigation';
+  import { leftOut, rowsBetween, verticalStep, type Layout } from './rows';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
-  import { cards, discard, reduced, say, star, view } from './view.svelte';
+  import { cards, closed, discard, reduced, say, star, view } from './view.svelte';
 
   let {
     clips: listed,
@@ -18,7 +18,7 @@
   let box = $state<HTMLElement>();
   const uid = $props.id();
   // the one clip in the tab order, the first until another takes focus
-  let focused = $state<string | null>(null);
+  let focused = $state(closed.path);
   const selected = new SvelteSet<string>();
   let selectionRevision = 0;
   // where a shift click's range starts, and what the last range from there added
@@ -48,20 +48,120 @@
   let joining = $state<number | null>(null);
   const stop = $derived(clips.find((clip) => clip.path === focused) ?? clips[0]);
 
-  // a card far from the viewport keeps its place, name and size but nothing else, so a library
-  // of thousands lays out and holds a few elements a card instead of a dozen
-  const near = $state<Record<string, true>>({});
-  function nearby(node: HTMLElement, path: string) {
-    const stop = watchStill(node, (visible) => {
-      if (visible) near[path] = true;
-      else delete near[path];
+  // only the rows near the viewport hold cards. padding keeps the place of a session's other rows, and a
+  // session with none of them near is an empty box as high as it was, so a library of thousands lays out a
+  // few dozen cards. by a session's first clip, the first and last card of its rows
+  const near = $state<Record<string, [number, number]>>({});
+  let layout = $state.raw<Layout | null>(null);
+  const REACH = 200;
+  const gap = $derived(view.list ? 0 : 14);
+  // a session of one clip has no timeline, so the first of each kind is always drawn to tell what
+  // the rest of its kind take beside their rows. a title over two lines makes that differ, by the first clip
+  const kinds = $derived([sessions.findIndex((session) => session.length === 1), sessions.findIndex((session) => session.length > 1)]);
+  let beside = $state.raw([0, 0]);
+  const differ = new Map<string, number>();
+  // the sessions whose empty box went by the rest of its kind
+  const guessed = new Set<string>();
+  const head = (session: Clip[]) => differ.get(session[0].path) ?? beside[session.length > 1 ? 1 : 0];
+
+  // every card is as high and as wide as the next, so any one in the flow of its grid tells for all
+  function measure() {
+    const card = box?.querySelector('.clip:not(.away)');
+    if (!card) return false;
+    const { width, height } = card.getBoundingClientRect();
+    if (!height) return false;
+    const columns = Math.max(1, Math.round((card.parentElement!.clientWidth + gap) / (width + gap)));
+    const next = { columns, step: height + gap, gap, width };
+    const heads = kinds.map((n, kind) => {
+      if (n < 0) return beside[kind];
+      const section = box!.children[n];
+      const grid = section.lastElementChild as HTMLElement;
+      return section.getBoundingClientRect().height - grid.getBoundingClientRect().height + grid.offsetHeight - grid.clientHeight;
     });
-    return {
-      destroy() {
-        stop();
-        delete near[path];
-      }
+    const same = (a: number, b: number) => Math.abs(a - b) < 0.01;
+    if (layout && layout.columns === columns && layout.gap === gap && same(layout.step, next.step) && same(layout.width, width) && heads.every((h, i) => same(h, beside[i]))) return false;
+    differ.clear();
+    guessed.clear();
+    beside = heads;
+    layout = next;
+    return true;
+  }
+
+  const top = (n: number) => box!.children[n].getBoundingClientRect().top + head(sessions[n]);
+
+  function look() {
+    if (!box || !layout) return;
+    const page = box.closest('.view')!;
+    const frame = page.getBoundingClientRect();
+    const [from, to] = [frame.top - REACH, frame.bottom + REACH];
+    let n = 0;
+    for (let end = sessions.length; n < end; ) {
+      const middle = (n + end) >> 1;
+      if (box.children[middle].getBoundingClientRect().bottom < from) n = middle + 1;
+      else end = middle;
+    }
+    const kept = new Set<string>();
+    let pointed = false;
+    let moved = 0;
+    for (; n < sessions.length; n++) {
+      const session = sessions[n];
+      const { path } = session[0];
+      const area = box.children[n].getBoundingClientRect();
+      if (area.top > to) break;
+      const all = leftOut(session.length, layout, 0, 0)[0];
+      if (box.children[n].childElementCount) {
+        const more = area.height - all - head(session);
+        if (Math.abs(more) > 0.5) {
+          if (guessed.has(path) && area.top < frame.top) moved += more;
+          differ.set(path, area.height - all);
+        }
+        guessed.delete(path);
+      } else guessed.add(path);
+      const start = area.top + head(session);
+      const [first, last] = rowsBetween(session.length, layout, from - start, to - start);
+      kept.add(path);
+      const was = near[path];
+      if (was?.[0] !== first || was[1] !== last) near[path] = [first, last];
+      pointed ||= session.slice(first, last).some((clip) => clip.path === hovered?.path);
+    }
+    for (const path in near) if (!kept.has(path)) delete near[path];
+    // a card that goes from under the pointer sends no pointerout
+    if (hovered && !pointed) hovered = null;
+    // what's in view stays there when a session above it turns out higher than its empty box
+    if (moved) page.scrollTop += moved;
+  }
+
+  // a new layout moves the sessions below, so they're drawn before looking which are near
+  function place() {
+    // ceri runs what's waiting on a promise when a card in focus is removed, in the middle of svelte's update
+    if ($effect.tracking()) setTimeout(place);
+    else if (box?.children.length === sessions.length && !measure()) look();
+  }
+
+  $effect(() => {
+    void [sessions, layout, view.list, view.card];
+    queueMicrotask(place);
+  });
+
+  $effect(() => {
+    const page = box!.closest('.view')!;
+    const sized = new ResizeObserver(place);
+    sized.observe(box!);
+    sized.observe(page);
+    page.addEventListener('scroll', place);
+    return () => {
+      sized.disconnect();
+      page.removeEventListener('scroll', place);
     };
+  });
+
+  // the cards a session draws, by index, with the one that holds the tab stop wherever it is
+  function shown(session: Clip[], span: [number, number] | undefined, held: number) {
+    const [first, last] = span ?? [0, 0];
+    const all = Array.from({ length: Math.min(last, session.length) - first }, (_, i) => first + i);
+    if (held >= 0 && held < first) all.unshift(held);
+    else if (held >= last) all.push(held);
+    return all;
   }
 
   // A hover already knows which section owns it. Avoid looking through
@@ -172,6 +272,8 @@
 
   function move(path: string) {
     focused = path;
+    // the card may be far away and only drawn now that it holds the tab stop
+    flushSync();
     card(path)?.focus();
   }
 
@@ -222,11 +324,8 @@
     invoke('drag_out', { paths }).catch((err) => say(String(err), true));
   }
 
-  function vertical(from: HTMLElement, index: number, dir: 1 | -1, far = 0): HTMLElement {
-    // Keep simple enumeration for small grids. Large grids only need nearby cards.
-    return clips.length < 128
-      ? verticalCard(from, box!.querySelectorAll<HTMLElement>('[role="option"]'), dir, far, index)
-      : verticalGridCard(from, dir, far);
+  function vertical(index: number, dir: 1 | -1, far = 0) {
+    return layout ? clips[verticalStep(sessions.map((session) => session.length), layout, index, dir, far, top)].path : undefined;
   }
 
   function keys(e: KeyboardEvent) {
@@ -244,10 +343,10 @@
         : ({
             ArrowLeft: () => clips[i - 1]?.path,
             ArrowRight: () => clips[i + 1]?.path,
-            ArrowUp: () => vertical(el, i, -1).dataset.path,
-            ArrowDown: () => vertical(el, i, 1).dataset.path,
-            PageUp: () => vertical(el, i, -1, page).dataset.path,
-            PageDown: () => vertical(el, i, 1, page).dataset.path,
+            ArrowUp: () => vertical(i, -1),
+            ArrowDown: () => vertical(i, 1),
+            PageUp: () => vertical(i, -1, page),
+            PageDown: () => vertical(i, 1, page),
             Home: () => clips[0].path,
             End: () => clips[clips.length - 1].path
           } as Record<string, () => string | undefined>)[e.key];
@@ -325,6 +424,7 @@
   class:tight={view.card === cards[0]}
   class:bare={!showApp}
   style:--card="{view.card}px"
+  style:--gap="{gap}px"
   role="listbox"
   aria-multiselectable="true"
   aria-label="Clips"
@@ -342,55 +442,70 @@
     {@const tab = !grouped || stop?.session === session[0].session ? stop?.path : undefined}
     {@const label = grouped ? `${uid}-${n}` : ''}
     {@const preview = hovered?.owner === label ? hovered.path : null}
-    <section class="session" role={grouped ? 'group' : 'presentation'} aria-labelledby={label || undefined}>
-      {#if grouped}
-        <div class="session-head" id="{uid}-{n}">
-          {#if showApp}<span>{session[0].app}</span>{/if}
-          <span class:session-when={showApp}>{sessionTime(session)}</span>
-          <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
-        </div>
-        {#if session.length > 1}
-          <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
-          <div class="timeline" aria-hidden="true">
-            {#if near[session[0].path]}
-              {@const from = Math.min(...session.map(start))}
-              {@const whole = Math.max(session[0].modified - from, 1)}
-              {#each session as clip (clip.path)}
-                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                <span
-                  class="timeline-clip"
-                  class:on={preview === clip.path}
-                  class:starred={clip.starred}
-                  style:left="{((start(clip) - from) / whole) * 100}%"
-                  style:width="{((clip.seconds * 1000) / whole) * 100}%"
-                  title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
-                  onpointerenter={() => hover(clip.path, label)}
-                  onpointerleave={() => hovered?.path === clip.path && (hovered = null)}
-                  onclick={() => onopen(clip, clips)}
-                >
-                  {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
-                </span>
-              {/each}
-            {/if}
+    {@const span = near[session[0].path]}
+    {@const held = tab ? session.indexOf(stop) : -1}
+    {@const filled = span || held >= 0 || kinds.includes(n)}
+    {@const spare = layout && leftOut(session.length, layout, ...(span ?? [0, 0]))}
+    <section
+      class="session"
+      role={grouped ? 'group' : 'presentation'}
+      aria-labelledby={(filled && label) || undefined}
+      style:height={!filled && spare ? `${head(session) + spare[0]}px` : undefined}
+    >
+      {#if filled}
+        {#if grouped}
+          <div class="session-head" id="{uid}-{n}">
+            {#if showApp}<span>{session[0].app}</span>{/if}
+            <span class:session-when={showApp}>{sessionTime(session)}</span>
+            <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
           </div>
+          {#if session.length > 1}
+            <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
+            <div class="timeline" aria-hidden="true">
+              {#if span?.[0] === 0 && span[1]}
+                {@const from = Math.min(...session.map(start))}
+                {@const whole = Math.max(session[0].modified - from, 1)}
+                {#each session as clip (clip.path)}
+                  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                  <span
+                    class="timeline-clip"
+                    class:on={preview === clip.path}
+                    class:starred={clip.starred}
+                    style:left="{((start(clip) - from) / whole) * 100}%"
+                    style:width="{((clip.seconds * 1000) / whole) * 100}%"
+                    title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
+                    onpointerenter={() => hover(clip.path, label)}
+                    onpointerleave={() => hovered?.path === clip.path && (hovered = null)}
+                    onclick={() => onopen(clip, clips)}
+                  >
+                    {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
+                  </span>
+                {/each}
+              {/if}
+            </div>
+          {/if}
         {/if}
-      {/if}
-      <ul class="grid" class:picking role="presentation">
-        {#each session as clip (clip.path)}
-          {@const chosen = selected.has(clip.path)}
-          <li
-            class="clip"
-            class:picked={chosen}
-            role="option"
-            aria-selected={chosen}
-            tabindex={clip.path === tab ? 0 : -1}
-            data-path={clip.path}
-            use:nearby={clip.path}
-            draggable="true"
-          >
-            <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
-            <span class="clip-name">{title(clip)}</span>
-            {#if near[clip.path]}
+        <ul class="grid" class:picking role="presentation" style:padding-top={spare && `${spare[0]}px`} style:padding-bottom={spare && `${spare[1]}px`}>
+          {#each shown(session, span, held) as n (session[n].path)}
+            {@const clip = session[n]}
+            {@const chosen = selected.has(clip.path)}
+            {@const away = layout && !(span && n >= span[0] && n < span[1])}
+            <li
+              class="clip"
+              class:alt={n % 2 === 1}
+              class:picked={chosen}
+              class:away
+              style:top={away ? `${Math.floor(n / layout!.columns) * layout!.step}px` : undefined}
+              style:left={away ? `${(n % layout!.columns) * (layout!.width + layout!.gap)}px` : undefined}
+              style:width={away ? `${layout!.width}px` : undefined}
+              role="option"
+              aria-selected={chosen}
+              tabindex={clip.path === tab ? 0 : -1}
+              data-path={clip.path}
+              draggable="true"
+            >
+              <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
+              <span class="clip-name">{title(clip)}</span>
               {#if view.list}
                 {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
                 <span class="clip-cell">{when(clip)}</span>
@@ -430,20 +545,10 @@
                 <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
               </span>
               {#if clip.starred}<span class="spoken">, starred</span>{/if}
-            {:else if clip.starred}
-              <!-- far from view, only what sets the card's height, the line under it and the still's box, and the star a screen reader names -->
-              {#if !view.list && !grouped}{@render sub(clip)}{/if}
-              <div class="thumb"></div>
-              <span class="spoken">, starred</span>
-            {:else if !view.list && !grouped}
-              {@render sub(clip)}
-              <div class="thumb"></div>
-            {:else}
-              <div class="thumb"></div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </section>
   {/each}
 </div>
