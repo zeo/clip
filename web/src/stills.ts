@@ -178,9 +178,23 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
   }
 
   // the size each still's box is laid out at, from one observer, as reading it from a card would
-  // lay out the whole page for every card
-  const boxes = new Map<Element, (box: DOMRectReadOnly) => void>();
+  // lay out the whole page for every card. ceri works out the style of every observed box again for
+  // each frame, so past their first size only one is watched, and the others again once it changes, as
+  // the stills on show are cards of one grid
+  const boxes = new Map<Element, (box: DOMRectReadOnly) => boolean>();
   let resizes: ResizeObserver | undefined;
+  let watched: Element | undefined;
+
+  function sized(entries: ResizeObserverEntry[]) {
+    for (const { target, contentRect } of entries) {
+      const changed = boxes.get(target)?.(contentRect);
+      if (target !== watched) {
+        if (contentRect.width && contentRect.height) resizes?.unobserve(target);
+      } else if (changed) {
+        for (const other of boxes.keys()) if (other !== target) resizes?.observe(other);
+      }
+    }
+  }
 
   return function still(node: HTMLCanvasElement, path: string) {
     let box: DOMRectReadOnly | undefined;
@@ -255,16 +269,17 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
       }
     }
     boxes.set(node, (next) => {
-      const drawing = box?.width && box.height;
+      if (box?.width === next.width && box.height === next.height) return false;
+      const drawing = !!box?.width && !!box.height;
       box = next;
       clearTimeout(later);
       // a box that grows or shrinks with the window is drawn again once it settles
       if (drawing) later = setTimeout(draw, 150);
       else draw();
+      return drawing;
     });
-    resizes ??= new ResizeObserver((entries) => {
-      for (const entry of entries) boxes.get(entry.target)?.(entry.contentRect);
-    });
+    watched ??= node;
+    resizes ??= new ResizeObserver(sized);
     resizes.observe(node);
     return {
       update(next: string) {
@@ -276,6 +291,10 @@ export function canvasStills(bitmap: (path: string, cancelled: () => boolean) =>
         clearTimeout(later);
         boxes.delete(node);
         resizes?.unobserve(node);
+        if (watched === node) {
+          [watched] = boxes.keys();
+          if (watched) resizes?.observe(watched);
+        }
         stash();
         node.width = node.height = 0;
       }

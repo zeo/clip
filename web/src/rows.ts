@@ -16,6 +16,13 @@ export function leftOut(count: number, { columns, step, gap }: Layout, first: nu
   return [Math.floor(first / columns) * step, (all - Math.ceil(end / columns)) * step];
 }
 
+// how many px below the first of boxes this high each starts, with `between` px from one to the next, and
+// where one more would
+export function stack(heights: readonly number[], between: number): number[] {
+  let at = 0;
+  return [0, ...heights.map((height) => (at += height + between))];
+}
+
 // The card an up, down or page key moves to from card `at`, counted across sessions of `counts` cards whose
 // first rows start at `top`: in the first row at least `far` px away, or the last row that way if none is,
 // and nearest the column it left

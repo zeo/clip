@@ -4,7 +4,7 @@ import test from 'node:test';
 import { editorNeighbors, followEditorMove, libraryRows, pickRange, previewSession, rangePicker } from '../web/src/navigation.ts';
 import { microphoneTest } from '../web/src/meter.ts';
 import { libraryRefresh, refreshReader } from '../web/src/refresh.ts';
-import { leftOut, rowsBetween, verticalStep } from '../web/src/rows.ts';
+import { leftOut, rowsBetween, stack, verticalStep } from '../web/src/rows.ts';
 import { changeMix, loopSeekTarget, preparePlayers, seekPreview } from '../web/src/players.ts';
 import { canvasStills, queueStill, unloadVideo, waitForVideo, watchStill } from '../web/src/stills.ts';
 
@@ -323,6 +323,11 @@ test('Fast Shift ranges rebuild after clearing, select-all, deletion or a reorde
   step(3, 5);
 });
 
+test('Boxes stacked with a gap start below the ones before, with a place for one more', () => {
+  assert.deepEqual(stack([], 26), [0]);
+  assert.deepEqual(stack([10, 0, 30.5], 26), [0, 36, 62, 118.5]);
+});
+
 test('The rows near the viewport and the padding for the others take the height of all of them', () => {
   for (const count of [1, 3, 4, 5, 23, 24]) {
     for (const columns of [1, 4]) {
@@ -601,6 +606,53 @@ test('A filled canvas is the size of its box and crops the picture from its midd
   assert.deepEqual(rect.map((v) => Math.round(v)), [0, 31, 1920, 558, 0, 0, 1304, 379]);
   still.destroy();
   assert.deepEqual([node.width, node.height], [0, 0]);
+});
+
+test('One canvas is watched for the size of all of a set, and the others again once it changes', (t) => {
+  const watched = new Set();
+  const drawn = [];
+  let observer;
+  const replace = (key, value) => {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
+  };
+  replace('devicePixelRatio', 1);
+  replace('setTimeout', (run) => { run(); });
+  replace('clearTimeout', () => {});
+  replace('ResizeObserver', class {
+    constructor(cb) { observer = cb; }
+    observe(node) { watched.add(node); }
+    unobserve(node) { watched.delete(node); }
+  });
+  const action = canvasStills((path) => { drawn.push(path); return new Promise(() => {}); });
+  const report = (width, height) => observer([...watched].map((target) => ({ target, contentRect: { width, height } })));
+  const nodes = [{}, {}, {}];
+  const views = nodes.map((node, i) => action(node, String(i)));
+  assert.deepEqual([...watched], nodes);
+  report(0, 0); // not laid out yet
+  assert.deepEqual([...watched], nodes);
+  report(200, 113);
+  assert.deepEqual([[...watched], drawn.splice(0)], [[nodes[0]], ['0', '1', '2']]);
+  report(240, 135);
+  assert.deepEqual([[...watched], drawn.splice(0)], [nodes, ['0']]);
+  report(240, 135);
+  assert.deepEqual([[...watched], drawn.splice(0)], [[nodes[0]], ['1', '2']]);
+  views[0].destroy();
+  assert.deepEqual([...watched], [nodes[1]]);
+  report(240, 135);
+  assert.deepEqual([[...watched], drawn.splice(0)], [[nodes[1]], []]);
+  // resized in the same frame as the one watched left
+  views[1].destroy();
+  const late = {};
+  const last = action(late, 'late');
+  report(200, 113);
+  assert.deepEqual(drawn.splice(0), ['2', 'late']);
+  report(200, 113);
+  assert.deepEqual([[...watched], drawn.splice(0)], [[nodes[2]], []]);
+  views[2].destroy();
+  last.destroy();
+  assert.equal(watched.size, 0);
 });
 
 test('Closing the editor or hover preview clears the video source before releasing its decoder', () => {

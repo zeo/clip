@@ -4,7 +4,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import Thumb from './Thumb.svelte';
   import { libraryRows, previewSession, rangePicker } from './navigation';
-  import { leftOut, rowsBetween, verticalStep, type Layout } from './rows';
+  import { leftOut, rowsBetween, stack, verticalStep, type Layout } from './rows';
   import { afterRemoval, at, clock, day, size, title, type Clip, type Query } from './types';
   import { cards, closed, discard, reduced, say, star, view } from './view.svelte';
 
@@ -49,20 +49,32 @@
   const stop = $derived(clips.find((clip) => clip.path === focused) ?? clips[0]);
 
   // only the rows near the viewport hold cards. padding keeps the place of a session's other rows, and a
-  // session with none of them near is an empty box as high as it was, so a library of thousands lays out a
-  // few dozen cards. by a session's first clip, the first and last card of its rows
-  const near = $state<Record<string, [number, number]>>({});
+  // session with none of them near isn't in the page, its place kept by the margin of the next one that is,
+  // so a library of thousands lays out a few dozen cards. by a session's first clip, the first and last card
+  // of its rows
+  let near = $state.raw<ReadonlyMap<string, [number, number]>>(new Map());
   let layout = $state.raw<Layout | null>(null);
   const REACH = 200;
+  const BETWEEN = 26;
   const gap = $derived(view.list ? 0 : 14);
   // a session of one clip has no timeline, so the first of each kind is always drawn to tell what
   // the rest of its kind take beside their rows. a title over two lines makes that differ, by the first clip
   const kinds = $derived([sessions.findIndex((session) => session.length === 1), sessions.findIndex((session) => session.length > 1)]);
   let beside = $state.raw([0, 0]);
-  const differ = new Map<string, number>();
-  // the sessions whose empty box went by the rest of its kind
+  let differ = $state.raw<ReadonlyMap<string, number>>(new Map());
+  // the sessions whose place went by the rest of their kind
   const guessed = new Set<string>();
   const head = (session: Clip[]) => differ.get(session[0].path) ?? beside[session.length > 1 ? 1 : 0];
+
+  // the sessions in the page, by index
+  const filled = $derived.by(() => {
+    const held = sessions.findIndex((session) => !grouped || session[0].session === stop.session);
+    return Array.from(sessions.keys()).filter((n) => near.has(sessions[n][0].path) || n === held || kinds.includes(n));
+  });
+  // how many px below the first session each starts, and where one more would
+  const starts = $derived(stack(sessions.map((session) => (layout ? head(session) + leftOut(session.length, layout, 0, 0)[0] : 0)), BETWEEN));
+  // the px from the bottom of session `above` to the top of session `n` when none between them is in the page
+  const apart = (above: number, n: number) => starts[n] - starts[above + 1] + BETWEEN;
 
   // every card is as high and as wide as the next, so any one in the flow of its grid tells for all
   function measure() {
@@ -74,60 +86,69 @@
     const next = { columns, step: height + gap, gap, width };
     const heads = kinds.map((n, kind) => {
       if (n < 0) return beside[kind];
-      const section = box!.children[n];
+      const section = box!.children[filled.indexOf(n)];
       const grid = section.lastElementChild as HTMLElement;
       return section.getBoundingClientRect().height - grid.getBoundingClientRect().height + grid.offsetHeight - grid.clientHeight;
     });
     const same = (a: number, b: number) => Math.abs(a - b) < 0.01;
     if (layout && layout.columns === columns && layout.gap === gap && same(layout.step, next.step) && same(layout.width, width) && heads.every((h, i) => same(h, beside[i]))) return false;
-    differ.clear();
+    differ = new Map();
     guessed.clear();
     beside = heads;
     layout = next;
     return true;
   }
 
-  const top = (n: number) => box!.children[n].getBoundingClientRect().top + head(sessions[n]);
+  function top(n: number) {
+    const i = filled.filter((other) => other <= n).length - 1;
+    const area = box!.children[i].getBoundingClientRect();
+    return (filled[i] === n ? area.top : area.bottom + apart(filled[i], n)) + head(sessions[n]);
+  }
 
   function look() {
     if (!box || !layout) return;
     const page = box.closest('.view')!;
     const frame = page.getBoundingClientRect();
     const [from, to] = [frame.top - REACH, frame.bottom + REACH];
-    let n = 0;
-    for (let end = sessions.length; n < end; ) {
-      const middle = (n + end) >> 1;
-      if (box.children[middle].getBoundingClientRect().bottom < from) n = middle + 1;
-      else end = middle;
-    }
-    const kept = new Set<string>();
-    let pointed = false;
+    const areas = Array.from(box.children, (section) => section.getBoundingClientRect());
+    const heads = new Map(differ);
+    let taller = false;
     let moved = 0;
-    for (; n < sessions.length; n++) {
+    for (const [i, area] of areas.entries()) {
+      const session = sessions[filled[i]];
+      const { path } = session[0];
+      const height = area.height - leftOut(session.length, layout, 0, 0)[0];
+      const more = height - head(session);
+      if (Math.abs(more) > 0.5) {
+        if (guessed.has(path) && area.top < frame.top) moved += more;
+        heads.set(path, height);
+        taller = true;
+      }
+      guessed.delete(path);
+    }
+    if (taller) differ = heads;
+    const spans = new Map<string, [number, number]>();
+    let pointed = false;
+    let i = Math.max(0, areas.filter((area) => area.top <= from).length - 1);
+    for (let n = filled[i]; n < sessions.length; n++) {
+      if (n === filled[i + 1]) i++;
       const session = sessions[n];
       const { path } = session[0];
-      const area = box.children[n].getBoundingClientRect();
-      if (area.top > to) break;
-      const all = leftOut(session.length, layout, 0, 0)[0];
-      if (box.children[n].childElementCount) {
-        const more = area.height - all - head(session);
-        if (Math.abs(more) > 0.5) {
-          if (guessed.has(path) && area.top < frame.top) moved += more;
-          differ.set(path, area.height - all);
-        }
-        guessed.delete(path);
-      } else guessed.add(path);
-      const start = area.top + head(session);
+      const drawn = n === filled[i];
+      const above = drawn ? areas[i].top : areas[i].bottom + apart(filled[i], n);
+      if (above > to) break;
+      const start = above + head(session);
+      if (start + leftOut(session.length, layout, 0, 0)[0] < from) continue;
+      if (!drawn) guessed.add(path);
       const [first, last] = rowsBetween(session.length, layout, from - start, to - start);
-      kept.add(path);
-      const was = near[path];
-      if (was?.[0] !== first || was[1] !== last) near[path] = [first, last];
+      const was = near.get(path);
+      spans.set(path, was?.[0] === first && was[1] === last ? was : [first, last]);
       pointed ||= session.slice(first, last).some((clip) => clip.path === hovered?.path);
     }
-    for (const path in near) if (!kept.has(path)) delete near[path];
+    if (spans.size !== near.size || Array.from(spans).some(([path, span]) => near.get(path) !== span)) near = spans;
     // a card that goes from under the pointer sends no pointerout
     if (hovered && !pointed) hovered = null;
-    // what's in view stays there when a session above it turns out higher than its empty box
+    // what's in view stays there when a session above it turns out higher than guessed
     if (moved) page.scrollTop += moved;
   }
 
@@ -135,18 +156,21 @@
   function place() {
     // ceri runs what's waiting on a promise when a card in focus is removed, in the middle of svelte's update
     if ($effect.tracking()) setTimeout(place);
-    else if (box?.children.length === sessions.length && !measure()) look();
+    else if (box && placed === filled && !measure()) look();
   }
 
+  // what the page holds, which trails `filled` until svelte's next update
+  let placed: number[] | undefined;
   $effect(() => {
-    void [sessions, layout, view.list, view.card];
+    void [layout, view.list, view.card];
+    placed = filled;
     queueMicrotask(place);
   });
 
   $effect(() => {
     const page = box!.closest('.view')!;
     const sized = new ResizeObserver(place);
-    sized.observe(box!);
+    sized.observe(box!, { box: 'border-box' });
     sized.observe(page);
     page.addEventListener('scroll', place);
     return () => {
@@ -425,6 +449,7 @@
   class:bare={!showApp}
   style:--card="{view.card}px"
   style:--gap="{gap}px"
+  style:padding-bottom="{sessions.length ? apart(filled[filled.length - 1], sessions.length) - BETWEEN : 0}px"
   role="listbox"
   aria-multiselectable="true"
   aria-label="Clips"
@@ -438,117 +463,115 @@
   onpointerout={out}
   ondragstart={drag}
 >
-  {#each sessions as session, n (session[0].path)}
+  {#each filled as n, i (sessions[n][0].path)}
+    {@const session = sessions[n]}
     {@const tab = !grouped || stop?.session === session[0].session ? stop?.path : undefined}
     {@const label = grouped ? `${uid}-${n}` : ''}
     {@const preview = hovered?.owner === label ? hovered.path : null}
-    {@const span = near[session[0].path]}
+    {@const span = near.get(session[0].path)}
     {@const held = tab ? session.indexOf(stop) : -1}
-    {@const filled = span || held >= 0 || kinds.includes(n)}
     {@const spare = layout && leftOut(session.length, layout, ...(span ?? [0, 0]))}
     <section
       class="session"
       role={grouped ? 'group' : 'presentation'}
-      aria-labelledby={(filled && label) || undefined}
-      style:height={!filled && spare ? `${head(session) + spare[0]}px` : undefined}
+      aria-labelledby={label || undefined}
+      style:margin-top={i ? `${apart(filled[i - 1], n)}px` : undefined}
     >
-      {#if filled}
-        {#if grouped}
-          <div class="session-head" id="{uid}-{n}">
-            {#if showApp}<span>{session[0].app}</span>{/if}
-            <span class:session-when={showApp}>{sessionTime(session)}</span>
-            <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
-          </div>
-          {#if session.length > 1}
-            <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
-            <div class="timeline" aria-hidden="true">
-              {#if span?.[0] === 0 && span[1]}
-                {@const from = Math.min(...session.map(start))}
-                {@const whole = Math.max(session[0].modified - from, 1)}
-                {#each session as clip (clip.path)}
-                  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-                  <span
-                    class="timeline-clip"
-                    class:on={preview === clip.path}
-                    class:starred={clip.starred}
-                    style:left="{((start(clip) - from) / whole) * 100}%"
-                    style:width="{((clip.seconds * 1000) / whole) * 100}%"
-                    title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
-                    onpointerenter={() => hover(clip.path, label)}
-                    onpointerleave={() => hovered?.path === clip.path && (hovered = null)}
-                    onclick={() => onopen(clip, clips)}
-                  >
-                    {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
-                  </span>
-                {/each}
-              {/if}
-            </div>
-          {/if}
-        {/if}
-        <ul class="grid" class:picking role="presentation" style:padding-top={spare && `${spare[0]}px`} style:padding-bottom={spare && `${spare[1]}px`}>
-          {#each shown(session, span, held) as n (session[n].path)}
-            {@const clip = session[n]}
-            {@const chosen = selected.has(clip.path)}
-            {@const away = layout && !(span && n >= span[0] && n < span[1])}
-            <li
-              class="clip"
-              class:alt={n % 2 === 1}
-              class:picked={chosen}
-              class:away
-              style:top={away ? `${Math.floor(n / layout!.columns) * layout!.step}px` : undefined}
-              style:left={away ? `${(n % layout!.columns) * (layout!.width + layout!.gap)}px` : undefined}
-              style:width={away ? `${layout!.width}px` : undefined}
-              role="option"
-              aria-selected={chosen}
-              tabindex={clip.path === tab ? 0 : -1}
-              data-path={clip.path}
-              draggable="true"
-            >
-              <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
-              <span class="clip-name">{title(clip)}</span>
-              {#if view.list}
-                {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
-                <span class="clip-cell">{when(clip)}</span>
-                <span class="clip-cell mono">{clip.kind === 'clip' ? clock(clip.seconds) : ''}</span>
-                <span class="clip-cell mono">{size(clip.bytes)}</span>
-                <span class="clip-cell mono">{#if clip.marks.length}{clip.marks.length}<span class="spoken"> marks</span>{/if}</span>
-              {:else}
-                <span class="clip-meta mono">
-                  {#if clip.marks.length}<span class="clip-marks"><span aria-hidden="true">◆</span>{clip.marks.length}<span class="spoken"> marks</span></span>{/if}
-                  {#if clip.source}<span class="clip-source" title="In {clip.source}'s folder, clip only reads it">{clip.source}</span>{/if}
-                  <span class="clip-size">{size(clip.bytes)}</span>
+      {#if grouped}
+        <div class="session-head" id="{uid}-{n}">
+          {#if showApp}<span>{session[0].app}</span>{/if}
+          <span class:session-when={showApp}>{sessionTime(session)}</span>
+          <span class="mono">{session.length} {session[0].kind === 'image' ? 'image' : 'clip'}{session.length === 1 ? '' : 's'}</span>
+        </div>
+        {#if session.length > 1}
+          <!-- the cards below carry the same clips for the keys and screen readers, this is the pointer's map of the session -->
+          <div class="timeline" aria-hidden="true">
+            {#if span?.[0] === 0 && span[1]}
+              {@const from = Math.min(...session.map(start))}
+              {@const whole = Math.max(session[0].modified - from, 1)}
+              {#each session as clip (clip.path)}
+                <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                <span
+                  class="timeline-clip"
+                  class:on={preview === clip.path}
+                  class:starred={clip.starred}
+                  style:left="{((start(clip) - from) / whole) * 100}%"
+                  style:width="{((clip.seconds * 1000) / whole) * 100}%"
+                  title="{title(clip)}, {at(start(clip))}, {clock(clip.seconds)}"
+                  onpointerenter={() => hover(clip.path, label)}
+                  onpointerleave={() => hovered?.path === clip.path && (hovered = null)}
+                  onclick={() => onopen(clip, clips)}
+                >
+                  {#each clip.marks as mark (mark)}<i style:left="{(mark / Math.max(clip.seconds, 1)) * 100}%"></i>{/each}
                 </span>
-                {#if !grouped}{@render sub(clip)}{/if}
-              {/if}
-              <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && preview === clip.path} />
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <span
-                class="pick"
-                aria-hidden="true"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  pick(clip, e.shiftKey);
-                }}
-              >
-                <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
-              </span>
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <span
-                class="star"
-                class:on={clip.starred}
-                aria-hidden="true"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  star([clip.path], !clip.starred);
-                }}
-              >
-                <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
-              </span>
-              {#if clip.starred}<span class="spoken">, starred</span>{/if}
-            </li>
-          {/each}
-        </ul>
+              {/each}
+            {/if}
+          </div>
+        {/if}
       {/if}
+      <ul class="grid" class:picking role="presentation" style:padding-top={spare && `${spare[0]}px`} style:padding-bottom={spare && `${spare[1]}px`}>
+        {#each shown(session, span, held) as n (session[n].path)}
+          {@const clip = session[n]}
+          {@const chosen = selected.has(clip.path)}
+          {@const away = layout && !(span && n >= span[0] && n < span[1])}
+          <li
+            class="clip"
+            class:alt={n % 2 === 1}
+            class:picked={chosen}
+            class:away
+            style:top={away ? `${Math.floor(n / layout!.columns) * layout!.step}px` : undefined}
+            style:left={away ? `${(n % layout!.columns) * (layout!.width + layout!.gap)}px` : undefined}
+            style:width={away ? `${layout!.width}px` : undefined}
+            role="option"
+            aria-selected={chosen}
+            tabindex={clip.path === tab ? 0 : -1}
+            data-path={clip.path}
+            draggable="true"
+          >
+            <!-- the title comes first, so it starts the name a screen reader gives the card, and css draws the still above it -->
+            <span class="clip-name">{title(clip)}</span>
+            {#if view.list}
+              {#if showApp}<span class="clip-cell">{clip.app}{#if clip.source}<span class="clip-source">{clip.source}</span>{/if}</span>{/if}
+              <span class="clip-cell">{when(clip)}</span>
+              <span class="clip-cell mono">{clip.kind === 'clip' ? clock(clip.seconds) : ''}</span>
+              <span class="clip-cell mono">{size(clip.bytes)}</span>
+              <span class="clip-cell mono">{#if clip.marks.length}{clip.marks.length}<span class="spoken"> marks</span>{/if}</span>
+            {:else}
+              <span class="clip-meta mono">
+                {#if clip.marks.length}<span class="clip-marks"><span aria-hidden="true">◆</span>{clip.marks.length}<span class="spoken"> marks</span></span>{/if}
+                {#if clip.source}<span class="clip-source" title="In {clip.source}'s folder, clip only reads it">{clip.source}</span>{/if}
+                <span class="clip-size">{size(clip.bytes)}</span>
+              </span>
+              {#if !grouped}{@render sub(clip)}{/if}
+            {/if}
+            <Thumb {clip} badge={!view.list} live={!view.list && view.previews && !reduced.current && preview === clip.path} />
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <span
+              class="pick"
+              aria-hidden="true"
+              onclick={(e) => {
+                e.stopPropagation();
+                pick(clip, e.shiftKey);
+              }}
+            >
+              <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
+            </span>
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <span
+              class="star"
+              class:on={clip.starred}
+              aria-hidden="true"
+              onclick={(e) => {
+                e.stopPropagation();
+                star([clip.path], !clip.starred);
+              }}
+            >
+              <svg viewBox="0 0 16 16"><path d="M8 1.6l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.2-3 4.3-.5z" /></svg>
+            </span>
+            {#if clip.starred}<span class="spoken">, starred</span>{/if}
+          </li>
+        {/each}
+      </ul>
     </section>
   {/each}
 </div>
