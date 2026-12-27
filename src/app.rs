@@ -267,6 +267,7 @@ struct Shared {
     videos: Mutex<library::Videos>,
     /// stills and decoded audio for the window, safe to lose
     cache: PathBuf,
+    editing: crate::export::preview::Editing,
     /// the run value that starts clip with windows
     login: String,
     /// the app id notifications come from
@@ -391,11 +392,13 @@ fn serve(restarted: bool) -> Result<(), String> {
             if let Ok(shared) = shared() {
                 post(shared.recorder, WM_HOLD, 0);
                 post(shared.recorder, WM_CLOSED, 0);
+                drop_audio(shared, None);
             }
         })
         // a long recording only plays once it's closed, so quitting closes it first
         .on_exit(|| {
             let Ok(shared) = shared() else { return };
+            drop_audio(shared, None);
             let taping = || shared.status.lock().expect("status poisoned").taping != 0;
             if taping() {
                 post(shared.recorder, WM_HOTKEY, RECORD);
@@ -543,6 +546,7 @@ fn start_up(app: &AppHandle, name: &str, identifier: &str, restarted: bool) -> R
         marks_file,
         videos: Mutex::default(),
         cache,
+        editing: Default::default(),
         login: name.into(),
         identifier: identifier.into(),
         first: AtomicBool::new(first),
@@ -730,7 +734,11 @@ fn commands(app: ceri::App) -> ceri::App {
         )
         .blocking_json_command("save_thumb", ceri::command!(|call| save_thumb(shared()?, call)))
         .blocking_json_command("image_still", ceri::command!(|path: PathBuf| image_still(shared()?, path)))
-        .blocking_json_command("track_audio", ceri::command!(|path: PathBuf| track_audio(shared()?, path)))
+        .blocking_json_command(
+            "track_audio",
+            ceri::command!(|path: PathBuf, page: u64| track_audio(shared()?, path, page)),
+        )
+        .blocking_json_command("drop_audio", ceri::command!(|page: u64| drop_audio(shared()?, Some(page))))
         .blocking_json_command(
             "export",
             ceri::command!(|path: PathBuf,
@@ -1979,15 +1987,15 @@ fn game_art(handle: &'static AppHandle, shared: &Shared, app: String) -> Result<
 }
 
 /// Decodes every audio track of a clip to its own wav, since the webview only plays the first.
-fn track_audio(shared: &Shared, path: PathBuf) -> Result<Vec<crate::export::preview::Track>, String> {
+fn track_audio(shared: &Shared, path: PathBuf, page: u64) -> Result<Vec<crate::export::preview::Track>, String> {
     listed(shared, &path)?;
     let audio = shared.cache.join("audio");
-    blocking(move || {
-        // only the clip open now keeps its decoded audio
-        let _ = std::fs::remove_dir_all(&audio);
-        std::fs::create_dir_all(&audio).map_err(|e| e.to_string())?;
-        crate::export::preview::tracks(&path, &audio)
-    })
+    let wanted = shared.editing.open(page, &audio).map_err(|e| e.to_string())?;
+    blocking(move || crate::export::preview::tracks(&path, &audio, || wanted.load(Ordering::Relaxed)))
+}
+
+fn drop_audio(shared: &Shared, page: Option<u64>) {
+    shared.editing.leave(page, &shared.cache.join("audio"));
 }
 
 // one export runs at a time, the window waits on it before starting another

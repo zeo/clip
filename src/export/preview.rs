@@ -2,7 +2,8 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::audio::{BLOCK, CHANNELS, RATE};
 use crate::ring::SECOND;
@@ -18,18 +19,60 @@ const PEAKS: usize = 800;
 const MAX_PAGE: usize = 1024 * BLOCK;
 const BATCH: usize = 64 * MAX_PAGE;
 
-pub fn tracks(path: &Path, audio: &Path) -> Result<Vec<Track>, String> {
+/// the clip page whose tracks are in the cache, by the number it gave itself, and whether it still wants them
+#[derive(Default)]
+pub struct Editing(Mutex<Option<(u64, Arc<AtomicBool>)>>);
+
+impl Editing {
+    /// empties `audio` for the tracks of `page` and stops the decode before it
+    pub fn open(&self, page: u64, audio: &Path) -> io::Result<Arc<AtomicBool>> {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let mut editing = self.0.lock().expect("editing poisoned");
+        if let Some((_, before)) = editing.replace((page, wanted.clone())) {
+            before.store(false, Ordering::Relaxed);
+        }
+        let _ = std::fs::remove_dir_all(audio);
+        std::fs::create_dir_all(audio)?;
+        Ok(wanted)
+    }
+
+    /// stops decoding for `page`, or for whichever is open, and deletes its tracks. a page left for another
+    /// clip can say so after that clip's page opened, whose tracks stay
+    pub fn leave(&self, page: Option<u64>, audio: &Path) {
+        let mut editing = self.0.lock().expect("editing poisoned");
+        if let Some((_, wanted)) = editing.take_if(|(open, _)| page.is_none_or(|page| page == *open)) {
+            wanted.store(false, Ordering::Relaxed);
+            let _ = std::fs::remove_dir_all(audio);
+        }
+    }
+}
+
+/// decodes each of `path`'s tracks to a wav in `audio`, failing at the next packet once `wanted` says no,
+/// and a failure leaves none of the wavs behind
+pub fn tracks(path: &Path, audio: &Path, wanted: impl Fn() -> bool) -> Result<Vec<Track>, String> {
     // Switching clips can start another decode before the previous one finishes.
     // Never let an old writer overwrite a new track or clean up its file.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut tracks = Vec::new();
-    super::walk_tracks(path, &[], |reader, stream, name, _| {
+    let mut tracks: Vec<Track> = Vec::new();
+    let decoded = super::walk_tracks(path, &[], |reader, stream, name, _| {
         let path = audio.join(format!("{id} {}.wav", tracks.len()));
-        let peaks = cache(&path, |put| crate::sync::each_sample(reader, stream, put).map_err(super::unreadable))?;
+        let peaks = cache(&path, |put| {
+            crate::sync::each_sample_while(reader, stream, |time, data| {
+                put(time, data);
+                wanted()
+            })
+            .map_err(super::unreadable)
+        })?;
         tracks.push(Track { name, path, peaks });
         Ok(())
-    })?;
+    });
+    if let Err(e) = decoded {
+        for track in &tracks {
+            let _ = std::fs::remove_file(&track.path);
+        }
+        return Err(e);
+    }
     Ok(tracks)
 }
 
@@ -409,6 +452,31 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn leaving_a_clip_deletes_its_audio_but_not_the_next_one_s() {
+        let audio = std::env::temp_dir().join(format!("clip-leaving-{}", std::process::id()));
+        let editing = Editing::default();
+        let first = editing.open(1, &audio).unwrap();
+        std::fs::write(audio.join("0 0.wav"), b"first").unwrap();
+        let second = editing.open(2, &audio).unwrap();
+        assert!(!first.load(Ordering::Relaxed) && second.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 0);
+        let track = audio.join("1 0.wav");
+        std::fs::write(&track, b"second").unwrap();
+        // the first page's leave arrives after the second page opened
+        editing.leave(Some(1), &audio);
+        assert!(second.load(Ordering::Relaxed) && track.is_file());
+        editing.leave(Some(2), &audio);
+        assert!(!second.load(Ordering::Relaxed) && !audio.exists());
+        // the same page reads its tracks again after a replace, and closing the window leaves any page
+        let before = editing.open(3, &audio).unwrap();
+        let after = editing.open(3, &audio).unwrap();
+        assert!(!before.load(Ordering::Relaxed) && after.load(Ordering::Relaxed));
+        editing.leave(None, &audio);
+        assert!(!after.load(Ordering::Relaxed) && !audio.exists());
+        editing.leave(None, &audio);
+    }
+
     #[cfg(windows)]
     #[test]
     fn editor_cache_matches_media_foundation_decoding() {
@@ -426,7 +494,7 @@ mod tests {
         pcm.extend([4u8, 3, 2, 1].repeat(RATE as usize));
         std::fs::write(&source, [header(pcm.len() as u32), pcm].concat()).unwrap();
         let reference = crate::export::tracks(&source).unwrap();
-        let cached = tracks(&source, &dir).unwrap();
+        let cached = tracks(&source, &dir, || true).unwrap();
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].name, reference[0].0);
         let wav = std::fs::read(&cached[0].path).unwrap();
@@ -445,10 +513,8 @@ mod tests {
     mod cancellation_probe {
         use super::*;
         use std::sync::Arc;
-        use windows::core::{Result as WinResult, GUID};
         use windows::Win32::Foundation::E_ABORT;
         use windows::Win32::Media::MediaFoundation::*;
-        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
         struct Scratch(PathBuf);
@@ -505,37 +571,6 @@ mod tests {
             crate::save::write_mp4(path, &video, format, &audio, &["low", "high"], None).unwrap();
         }
 
-        // Test-only counterpart of sync::each_sample. Its no-stop path must
-        // match the production PCM and peaks. A checkpoint stops between
-        // samples, after unlocking its buffer, without changing production.
-        fn read_probe(
-            reader: &IMFSourceReader,
-            stream: u32,
-            mut visit: impl FnMut(i64, &[u8]) -> bool,
-        ) -> WinResult<()> {
-            unsafe {
-                reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-                reader.SetStreamSelection(stream, true)?;
-                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(0i64))?;
-                loop {
-                    let (mut flags, mut time, mut sample) = (0, 0, None);
-                    reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))?;
-                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                        return Ok(());
-                    }
-                    let Some(sample) = sample else { continue };
-                    let buffer = sample.ConvertToContiguousBuffer()?;
-                    let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
-                    buffer.Lock(&mut bytes, None, Some(&mut len))?;
-                    let more = visit(time, std::slice::from_raw_parts(bytes, len as usize));
-                    buffer.Unlock()?;
-                    if !more {
-                        return Err(E_ABORT.into());
-                    }
-                }
-            }
-        }
-
         fn measure(source: &Path, dir: &Path, budget: Option<usize>) -> (Result<Vec<Track>, String>, Work) {
             let mut work = Work::default();
             let mut made = Vec::new();
@@ -549,7 +584,7 @@ mod tests {
                         budget.is_none_or(|limit| work.pcm < limit)
                     };
                     let decoded = if budget.is_some() {
-                        read_probe(reader, stream, visit)
+                        crate::sync::each_sample_while(reader, stream, visit)
                     } else {
                         crate::sync::each_sample(reader, stream, |time, data| {
                             visit(time, data);
@@ -609,7 +644,7 @@ mod tests {
 
             let (normal, baseline) = measure(&source, &normal_dir, None);
             let normal = normal.unwrap();
-            assert_same(&tracks(&source, &production_dir).unwrap(), &normal);
+            assert_same(&tracks(&source, &production_dir, || true).unwrap(), &normal);
             assert_eq!((&*normal[0].name, &*normal[1].name), ("low", "high"));
             assert!(std::fs::read(&normal[0].path).unwrap() != std::fs::read(&normal[1].path).unwrap());
 
@@ -631,8 +666,17 @@ mod tests {
             assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
             assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
 
-            // Reopen immediately with the same cache names; no production
-            // behavior is changed, and the full no-stop decode must be exact.
+            // the editor's own decode stops in either track once its page is left,
+            // and takes the finished first one with it
+            for limit in [64, baseline.packets / 2 + 64] {
+                let seen = std::cell::Cell::new(0);
+                let stopped = tracks(&source, &probe_dir, || seen.replace(seen.get() + 1) < limit);
+                assert!(stopped.is_err());
+                assert_eq!(seen.get(), limit + 1);
+                assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
+            }
+
+            // reopened right away with the same cache names, the whole decode is exact
             let (again, reopened) = measure(&source, &probe_dir, Some(usize::MAX));
             assert_same(&normal, &again.unwrap());
             assert_eq!(reopened.pcm, baseline.pcm);

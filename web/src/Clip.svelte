@@ -1,3 +1,7 @@
+<script module lang="ts">
+  let pages = 0;
+</script>
+
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { appWindow, fileSrc, invoke, listen } from './host';
@@ -35,6 +39,8 @@
   } = $props();
   // This component is keyed by the visit, whose operations can finish after it leaves.
   const owner = untrack(() => ({ visit, rewind }));
+  // commands don't run in order, so the audio dropped on leaving goes by the page it was read for
+  const page = ++pages;
 
   type Lane = { name: string; audio: HTMLAudioElement; peaks: string; muted: boolean; solo: boolean };
   // as many as track_audio sends
@@ -154,6 +160,7 @@
       loads++;
       cancelFollow();
       release();
+      invoke('drop_audio', { page }).catch(() => {});
       lanes = [];
       // stepping to the next clip keeps the screen filled, anything else gives the window back
       if (full) setTimeout(() => document.querySelector('.theater.full') || appWindow.setFullscreen(false));
@@ -168,7 +175,7 @@
     release();
     [lanes, listed, audioError, loading] = [[], null, '', true];
     try {
-      const tracks = await invoke<Track[]>('track_audio', { path: clip.path });
+      const tracks = await invoke<Track[]>('track_audio', { path: clip.path, page });
       if (ticket !== loads) return;
       listed = tracks.length;
       // streamed from the cache, since a long clip's tracks decoded whole run to gigabytes

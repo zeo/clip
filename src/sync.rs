@@ -2,7 +2,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_ABORT, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Gdi::{
     GetStockObject, InvalidateRect, UpdateWindow, BLACK_BRUSH, GET_STOCK_OBJECT_FLAGS, HBRUSH, WHITE_BRUSH,
@@ -343,6 +343,18 @@ pub fn onsets(path: &std::path::Path) -> Result<(Vec<i64>, Vec<i64>)> {
 }
 
 pub fn each_sample(reader: &IMFSourceReader, stream: u32, mut visit: impl FnMut(i64, &[u8])) -> Result<()> {
+    each_sample_while(reader, stream, |time, data| {
+        visit(time, data);
+        true
+    })
+}
+
+/// [`each_sample`] for as long as `visit` wants more, failing with E_ABORT once it doesn't
+pub fn each_sample_while(
+    reader: &IMFSourceReader,
+    stream: u32,
+    mut visit: impl FnMut(i64, &[u8]) -> bool,
+) -> Result<()> {
     unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         reader.SetStreamSelection(stream, true)?;
@@ -360,8 +372,11 @@ pub fn each_sample(reader: &IMFSourceReader, stream: u32, mut visit: impl FnMut(
             let buffer = sample.ConvertToContiguousBuffer()?;
             let (mut data, mut length) = (std::ptr::null_mut(), 0);
             buffer.Lock(&mut data, None, Some(&mut length))?;
-            visit(time, std::slice::from_raw_parts(data, length as usize));
+            let more = visit(time, std::slice::from_raw_parts(data, length as usize));
             buffer.Unlock()?;
+            if !more {
+                return Err(E_ABORT.into());
+            }
         }
     }
 }
