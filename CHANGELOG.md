@@ -2,6 +2,25 @@
 
 dates are release-tag dates.
 
+## [0.1.9] - 2026-12-27
+
+### changes
+- long clip lists hold only the cards near the view, so arrow keys, hover and search stay quick with thousands of clips
+- a save, star, mark or rename opens only new or changed videos and redraws only the cards that changed
+- a minimized window rests while a game is recorded, and catches up when it comes back
+- while recording, the display is read again only when Windows says one changed; HDR displays are still read once a second
+- screenshot and GIF stills are made outside the window, and game art, logos and screenshots no longer stay in memory at full size until the window closes
+- muting or soloing a track in the editor leaves the other tracks playing
+- the editor's and Settings' styles load with their pages
+
+### fixes
+- the editor steps past files that are gone, and stepping between clips and looping stay consistent
+- an exported image is always the frame you captured
+- settings you edit while others are being applied are kept, and the drive space shown belongs to the folder you picked
+- clips you select while a join runs stay selected
+- saved clip dates follow your local calendar day
+- keyboard focus comes back when you leave a game
+
 ## [0.1.8] - 2026-12-17
 
 ### changes
