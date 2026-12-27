@@ -2,6 +2,12 @@
 
 dates are release-tag dates.
 
+## [0.1.10] - 2026-12-27
+
+### fixes
+- setup installs over clip while it is still open: when Windows holds on to a file for a few seconds after it closes, setup tries again for up to 10 seconds instead of failing
+- setup no longer downloads WebView2, which clip does not use
+
 ## [0.1.9] - 2026-12-27
 
 ### changes
