@@ -67,12 +67,12 @@ windows = { version = "0.62.2", features = [
 hdrkit = { git = "https://github.com/zeo/hdrkit", rev = "caac5aa0a83ac4e0e6f58729189d29022ad26564" }
 # the implement macro expands to windows_core paths
 windows-core = "0.62.2"
-ceri = { git = "https://github.com/zeo/ceri", tag = "v0.1.16" }
+ceri = { git = "https://github.com/zeo/ceri", rev = "4088876391346bee405fd61efc6de3994dda9588" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [build-dependencies]
-ceri-build = { git = "https://github.com/zeo/ceri", tag = "v0.1.16" }
+ceri-build = { git = "https://github.com/zeo/ceri", rev = "4088876391346bee405fd61efc6de3994dda9588" }
 
 [profile.release]
 codegen-units = 1
