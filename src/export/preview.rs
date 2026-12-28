@@ -3,7 +3,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Media::MediaFoundation::IMFSourceReader;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::audio::{BLOCK, CHANNELS, RATE};
 use crate::ring::SECOND;
@@ -18,6 +21,7 @@ pub struct Track {
 const PEAKS: usize = 800;
 const MAX_PAGE: usize = 1024 * BLOCK;
 const BATCH: usize = 64 * MAX_PAGE;
+const DECODERS: usize = 4;
 
 /// the clip page whose tracks are in the cache, by the number it gave itself, and whether it still wants them
 #[derive(Default)]
@@ -47,33 +51,65 @@ impl Editing {
     }
 }
 
-/// decodes each of `path`'s tracks to a wav in `audio`, failing at the next packet once `wanted` says no,
-/// and a failure leaves none of the wavs behind
-pub fn tracks(path: &Path, audio: &Path, wanted: impl Fn() -> bool) -> Result<Vec<Track>, String> {
+/// decodes `path`'s tracks to a wav each in `audio`, up to [`DECODERS`] at once, failing at the next packet
+/// once `wanted` says no, and a failure leaves none of the wavs behind
+pub fn tracks(path: &Path, audio: &Path, wanted: impl Fn() -> bool + Sync) -> Result<Vec<Track>, String> {
     // Switching clips can start another decode before the previous one finishes.
     // Never let an old writer overwrite a new track or clean up its file.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut tracks: Vec<Track> = Vec::new();
-    let decoded = super::walk_tracks(path, &[], |reader, stream, name, _| {
-        let path = audio.join(format!("{id} {}.wav", tracks.len()));
-        let peaks = cache(&path, |put| {
-            crate::sync::each_sample_while(reader, stream, |time, data| {
-                put(time, data);
-                wanted()
-            })
-            .map_err(super::unreadable)
-        })?;
-        tracks.push(Track { name, path, peaks });
-        Ok(())
+    let reader = super::open(path).map_err(super::unreadable)?;
+    let streams = super::named_streams(&reader, path)?;
+    let next = AtomicUsize::new(0);
+    let made = Mutex::new(Vec::new());
+    let broken = OnceLock::new();
+    let decode = |reader: &IMFSourceReader| {
+        while broken.get().is_none() {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some((stream, name)) = streams.get(i) else { break };
+            let path = audio.join(format!("{id} {i}.wav"));
+            let peaks = super::decode_to_pcm(reader, *stream).map_err(super::unreadable).and_then(|()| {
+                cache(&path, |put| {
+                    crate::sync::each_sample_while(reader, *stream, |time, data| {
+                        put(time, data);
+                        wanted() && broken.get().is_none()
+                    })
+                    .map_err(super::unreadable)
+                })
+            });
+            match peaks {
+                Ok(peaks) => {
+                    made.lock().expect("made poisoned").push((i, Track { name: name.clone(), path, peaks }));
+                }
+                // the first error stops the other tracks, whose own don't count
+                Err(e) => {
+                    let _ = broken.set(e);
+                }
+            }
+        }
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 1..streams.len().min(cores).min(DECODERS) {
+            // a reader stays on its thread, and one that can't open leaves its tracks to the others
+            scope.spawn(|| {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if let Ok(reader) = super::open(path) {
+                    decode(&reader);
+                }
+            });
+        }
+        decode(&reader);
     });
-    if let Err(e) = decoded {
-        for track in &tracks {
+    let mut made = made.into_inner().expect("made poisoned");
+    if let Some(e) = broken.into_inner() {
+        for (_, track) in &made {
             let _ = std::fs::remove_file(&track.path);
         }
         return Err(e);
     }
-    Ok(tracks)
+    made.sort_unstable_by_key(|&(i, _)| i);
+    Ok(made.into_iter().map(|(_, track)| track).collect())
 }
 
 fn cache(path: &Path, read: impl FnOnce(&mut dyn FnMut(i64, &[u8])) -> Result<(), String>) -> Result<Vec<f32>, String> {
@@ -648,6 +684,28 @@ mod tests {
             assert_eq!((&*normal[0].name, &*normal[1].name), ("low", "high"));
             assert!(std::fs::read(&normal[0].path).unwrap() != std::fs::read(&normal[1].path).unwrap());
 
+            // telling the tracks apart reads no further than it has to, and what's decoded after it is what a
+            // reader that never did gives. every reader has to number the streams alike
+            let sizes = crate::save::frame_sizes(&source).unwrap();
+            assert!(crate::export::told_apart(&sizes) < sizes[0].len() / 4);
+            let streams = crate::export::named_streams(&crate::export::open(&source).unwrap(), &source).unwrap();
+            let mut turns = Vec::new();
+            for ((stream, _), track) in streams.iter().zip(&normal) {
+                let reader = crate::export::open(&source).unwrap();
+                crate::export::decode_to_pcm(&reader, *stream).unwrap();
+                let pcm = crate::export::decode(&reader, *stream).unwrap();
+                assert!(pcm == std::fs::read(&track.path).unwrap()[44..], "changed samples for {}", track.name);
+                let left: Vec<_> =
+                    pcm.as_chunks::<BLOCK>().0.iter().map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+                turns.push(left.windows(2).filter(|pair| pair[0] < 0 && pair[1] >= 0).count());
+            }
+            // tracks with the same frame sizes can't be told apart, and don't have to be
+            assert!(sizes[0] == sizes[1] || turns[1] > turns[0] * 5 / 4, "660 hz isn't the second track: {turns:?}");
+            for _ in 0..4 {
+                let reader = crate::export::open(&source).unwrap();
+                assert_eq!(crate::export::named_streams(&reader, &source).unwrap(), streams);
+            }
+
             // Cancel during the first track, after enough data was decoded to
             // enter the WAV writer's batch path. Do not retain unfinished WAVs.
             let (stopped, cancelled) = measure(&source, &probe_dir, Some(2 * BATCH));
@@ -666,13 +724,13 @@ mod tests {
             assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
             assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
 
-            // the editor's own decode stops in either track once its page is left,
-            // and takes the finished first one with it
-            for limit in [64, baseline.packets / 2 + 64] {
-                let seen = std::cell::Cell::new(0);
-                let stopped = tracks(&source, &probe_dir, || seen.replace(seen.get() + 1) < limit);
+            // the editor's own decode stops in both tracks once its page is left, at the last packet too,
+            // and takes a finished one with it
+            for limit in [64, baseline.packets / 2 + 64, baseline.packets - 1] {
+                let seen = AtomicUsize::new(0);
+                let stopped = tracks(&source, &probe_dir, || seen.fetch_add(1, Ordering::Relaxed) < limit);
                 assert!(stopped.is_err());
-                assert_eq!(seen.get(), limit + 1);
+                assert!((limit + 1..=limit + 2).contains(&seen.into_inner()));
                 assert_eq!(std::fs::read_dir(&probe_dir).unwrap().count(), 1);
             }
 

@@ -41,22 +41,36 @@ fn walk_tracks(
     tracks: &[usize],
     mut each: impl FnMut(&IMFSourceReader, u32, String, bool) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
-    let names = crate::save::probe(path).map(|probe| probe.tracks).unwrap_or_default();
-    let reader = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) }.map_err(unreadable)?;
-    let streams = unsafe { audio_streams(&reader, path) }.map_err(unreadable)?;
+    let reader = open(path).map_err(unreadable)?;
+    let streams = named_streams(&reader, path)?;
     let invalid = tracks.iter().find(|&&i| i >= streams.len());
-    for (i, stream) in streams.into_iter().enumerate() {
+    for (i, (stream, name)) in streams.into_iter().enumerate() {
         // Still decode every lane: a read error takes precedence over an invalid selection.
         let selected = invalid.is_none() && tracks.contains(&i);
-        unsafe { reader.SetCurrentMediaType(stream, None, &audio_type(MFAudioFormat_PCM).map_err(unreadable)?) }
-            .map_err(unreadable)?;
-        let name = names.get(i).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("track {}", i + 1));
+        decode_to_pcm(&reader, stream).map_err(unreadable)?;
         each(&reader, stream, name, selected)?;
     }
     if let Some(i) = invalid {
         return Err(format!("the clip has no track {i}"));
     }
     Ok(())
+}
+
+fn open(path: &Path) -> Result<IMFSourceReader> {
+    unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) }
+}
+
+/// the stream and the name of each of the file's audio tracks, in the file's order
+fn named_streams(reader: &IMFSourceReader, path: &Path) -> std::result::Result<Vec<(u32, String)>, String> {
+    let names = crate::save::probe(path).map(|probe| probe.tracks).unwrap_or_default();
+    let streams = unsafe { audio_streams(reader, path) }.map_err(unreadable)?;
+    let name = |i: usize| names.get(i).filter(|name| !name.is_empty()).cloned();
+    let named = |(i, stream)| (stream, name(i).unwrap_or_else(|| format!("track {}", i + 1)));
+    Ok(streams.into_iter().enumerate().map(named).collect())
+}
+
+fn decode_to_pcm(reader: &IMFSourceReader, stream: u32) -> Result<()> {
+    unsafe { reader.SetCurrentMediaType(stream, None, &audio_type(MFAudioFormat_PCM)?) }
 }
 
 fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
@@ -134,7 +148,7 @@ pub unsafe fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Result<Vec
     if found.len() < 2 {
         return Ok(found);
     }
-    let tracks = crate::save::frame_sizes(path).unwrap_or_default();
+    let mut tracks = crate::save::frame_sizes(path).unwrap_or_default();
     reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     for &stream in &found {
         reader.SetStreamSelection(stream, true)?;
@@ -142,20 +156,31 @@ pub unsafe fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Result<Vec
 
     if tracks.is_empty() {
         // Still drain the reader so an error isn't silently swallowed.
-        stream_frame_sizes(reader, &found, |_, _| {})?;
+        stream_frame_sizes(reader, &found, usize::MAX, |_, _| {})?;
         return Ok(found);
+    }
+    let enough = if tracks.len() == found.len() { told_apart(&tracks) } else { usize::MAX };
+    for track in &mut tracks {
+        track.truncate(enough);
     }
     // Include per-app tracks alongside game, desktop, voice and mic.
     // Cap the number of prefix comparisons on unusually wide inputs.
     const LANES: usize = 16;
     if found.len().max(tracks.len()) <= LANES {
         let mut seen = [StreamPrefix { candidates: &tracks, len: 0 }; LANES];
-        stream_frame_sizes(reader, &found, |lane, size| seen[lane].push(size))?;
+        stream_frame_sizes(reader, &found, enough, |lane, size| seen[lane].push(size))?;
         return Ok(in_track_order(&found, &tracks, |lane| seen[lane].frames()));
     }
     let mut sizes = vec![Vec::new(); found.len()];
-    stream_frame_sizes(reader, &found, |lane, size| sizes[lane].push(size))?;
+    stream_frame_sizes(reader, &found, enough, |lane, size| sizes[lane].push(size))?;
     Ok(in_track_order(&found, &tracks, |lane| Some(&sizes[lane])))
+}
+
+/// how many frames from the start tell every two different tracks apart
+fn told_apart(tracks: &[Vec<u32>]) -> usize {
+    let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let pairs = tracks.iter().enumerate().flat_map(|(i, a)| tracks[..i].iter().map(move |b| (a, b)));
+    pairs.filter(|(a, b)| a != b).map(|(a, b)| same(a, b) + 1).max().unwrap_or(0)
 }
 
 // Each stream only needs the first track still matching its prefix. A mismatch
@@ -187,10 +212,16 @@ impl StreamPrefix<'_> {
     }
 }
 
-/// Read all selected streams, even unmatched ones, to keep reader errors visible.
-unsafe fn stream_frame_sizes(reader: &IMFSourceReader, streams: &[u32], mut put: impl FnMut(usize, u32)) -> Result<()> {
-    let mut ended = 0;
-    while ended < streams.len() {
+/// reads the first `enough` frames of every selected stream, even unmatched ones, and an error past those
+/// is left for the decode to find
+unsafe fn stream_frame_sizes(
+    reader: &IMFSourceReader,
+    streams: &[u32],
+    enough: usize,
+    mut put: impl FnMut(usize, u32),
+) -> Result<()> {
+    let mut left = vec![enough; streams.len()];
+    while left.iter().any(|&left| left > 0) {
         let (mut index, mut flags, mut sample) = (0, 0, None);
         reader.ReadSample(
             MF_SOURCE_READER_ANY_STREAM.0 as u32,
@@ -204,14 +235,16 @@ unsafe fn stream_frame_sizes(reader: &IMFSourceReader, streams: &[u32], mut put:
             return Err(E_FAIL.into());
         }
         let Some(lane) = streams.iter().position(|&stream| stream == index) else { continue };
-        if let Some(sample) = sample {
+        if let Some(sample) = sample.filter(|_| left[lane] > 0) {
             put(lane, sample.GetTotalLength()?);
+            left[lane] -= 1;
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-            ended += 1;
+            left[lane] = 0;
         }
     }
-    Ok(())
+    // the reader takes no new type or position while it still has requests out for the other streams
+    reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32)
 }
 
 /// The streams reordered so the nth is the one whose frames match the file's nth audio track.
@@ -1078,6 +1111,27 @@ mod tests {
         expected.swap(4, 13);
         assert_eq!(order(&streams, &seen, &tracks), expected);
         assert_eq!(order(&streams, &seen, &[]), streams);
+    }
+
+    #[test]
+    fn tracks_are_told_apart_by_the_first_frames_that_differ() {
+        assert_eq!(told_apart(&[]), 0);
+        assert_eq!(told_apart(&[vec![6, 6, 6]]), 0);
+        // a silent track is as good as another silent one of the same length, and one that ends early is not
+        assert_eq!(told_apart(&[vec![6; 9], vec![6; 9]]), 0);
+        assert_eq!(told_apart(&[vec![6; 9], vec![6; 7]]), 8);
+        assert_eq!(told_apart(&[vec![6; 9], vec![]]), 1);
+
+        let mut tracks = vec![vec![6; 900]; 5];
+        tracks[0][0] = 9;
+        tracks[2][40] = 7;
+        tracks[4][300] = 8;
+        let enough = told_apart(&tracks);
+        assert_eq!(enough, 301);
+        // the streams come in another order, and the two that never differ keep theirs
+        let seen: Vec<_> = [4, 3, 2, 1, 0].map(|i: usize| tracks[i][..enough].to_vec()).into();
+        let cut: Vec<_> = tracks.iter().map(|track| track[..enough].to_vec()).collect();
+        assert_eq!(order(&[1, 2, 3, 4, 5], &seen, &cut), [5, 2, 3, 4, 1]);
     }
 
     #[test]
