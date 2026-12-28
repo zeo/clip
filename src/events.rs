@@ -302,8 +302,8 @@ pub fn watch_league(
     std::thread::spawn(move || {
         let read = || -> Option<(Value, Value)> {
             let me =
-                serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/activeplayername"), None).ok()?).ok()?;
-            let events = serde_json::from_slice(&crate::art::get(&format!("{LEAGUE}/eventdata"), None).ok()?).ok()?;
+                serde_json::from_slice(&crate::art::get_local(&format!("{LEAGUE}/activeplayername")).ok()?).ok()?;
+            let events = serde_json::from_slice(&crate::art::get_local(&format!("{LEAGUE}/eventdata")).ok()?).ok()?;
             Some((me, events))
         };
         league_polls(changes, Duration::from_secs(1), || playing().then(read).flatten(), send);

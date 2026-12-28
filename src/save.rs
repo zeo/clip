@@ -675,7 +675,7 @@ fn top(file: &mut std::fs::File, at: u64, len: u64) -> std::io::Result<Option<([
         n => n as u64,
     };
     let kind = [head[4], head[5], head[6], head[7]];
-    Ok((size >= 8 && at + size <= len).then_some((kind, size)))
+    Ok((size >= 8 && size <= len - at).then_some((kind, size)))
 }
 
 /// Rebuilds a fragmented recording a crash cut off, see [`defragment`], and gives its tracks the
@@ -756,7 +756,7 @@ pub fn defragment(path: &Path) -> std::io::Result<()> {
         return Err(invalid());
     }
     if !rebuilt {
-        let plain = plain(&moov, &mut moofs).ok_or_else(invalid)?;
+        let plain = plain(&moov, &mut moofs, end).ok_or_else(invalid)?;
         file.set_len(end)?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(&plain)?;
@@ -826,8 +826,8 @@ impl Samples {
 }
 
 /// The moov a plain mp4 of `moofs`, each with where it starts, needs in place of the fragmented
-/// `moov`.
-fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
+/// `moov`. `len` is how much of the file they and their media take.
+fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)], len: u64) -> Option<Vec<u8>> {
     let u32_at = |data: &[u8], at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
     let moov = child(moov, &[b"moov"])?;
     // trex: track id, then the default description index, duration, size and flags
@@ -837,6 +837,8 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
         .map(|(_, trex)| Some((u32_at(trex, 4)?, [u32_at(trex, 12)?, u32_at(trex, 16)?, u32_at(trex, 20)?])))
         .collect::<Option<_>>()?;
     let mut tracks: HashMap<u32, Samples> = HashMap::new();
+    // a run can declare samples without spending a byte on each, but every sample has media
+    let mut room = len;
     for (start, moof) in moofs {
         let mut next = *start;
         for (kind, traf) in boxes(child(moof, &[b"moof"])?)? {
@@ -882,7 +884,9 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
                     cursor = base.checked_add_signed(offset as i32 as i64)?;
                 }
                 let first_flags = field(0x4)?;
-                for i in 0..u32_at(trun, 4)? {
+                let count = u32_at(trun, 4)?;
+                room = room.checked_sub(u64::from(count))?;
+                for i in 0..count {
                     let duration = field(0x100)?.unwrap_or(duration);
                     let size = field(0x200)?.unwrap_or(size);
                     let flags = field(0x400)?.or(first_flags.filter(|_| i == 0)).unwrap_or(sample_flags);
@@ -890,7 +894,7 @@ fn plain(moov: &[u8], moofs: &mut [(u64, Vec<u8>)]) -> Option<Vec<u8>> {
                     // sample_is_non_sync_sample
                     let sync = flags & 0x1_0000 == 0;
                     samples.push(Sample { offset: cursor, size, duration }, composition, sync);
-                    cursor += size as u64;
+                    cursor = cursor.checked_add(u64::from(size))?;
                 }
             }
             next = cursor;
@@ -1040,7 +1044,8 @@ pub fn probe(path: &Path) -> std::io::Result<Probe> {
 /// Every audio track's frame sizes in track order, which tell its stream apart in a demuxer that
 /// lists the tracks in another order.
 pub fn frame_sizes(path: &Path) -> std::io::Result<Vec<Vec<u32>>> {
-    load_moov(path, skim_frame_sizes, |data| read_frame_sizes(&data))
+    let len = std::fs::metadata(path)?.len();
+    load_moov(path, |file, size| skim_frame_sizes(file, size, len), |data| read_frame_sizes(&data, len))
 }
 
 #[derive(Clone, Copy)]
@@ -1182,9 +1187,9 @@ fn audio_tables(data: &[u8], mut read: impl FnMut(&[u8]) -> Option<Vec<u32>>) ->
     Some(tracks)
 }
 
-fn read_frame_sizes(data: &[u8]) -> Option<Vec<Vec<u32>>> {
+fn read_frame_sizes(data: &[u8], file_len: u64) -> Option<Vec<Vec<u32>>> {
     audio_tables(data, |stsz| {
-        let (size, count) = size_header(stsz, stsz.len() as u64)?;
+        let (size, count) = size_header(stsz, stsz.len() as u64, file_len)?;
         Some(match size {
             0 => stsz[12..].as_chunks::<4>().0[..count].iter().copied().map(u32::from_be_bytes).collect(),
             size => vec![size; count],
@@ -1192,14 +1197,18 @@ fn read_frame_sizes(data: &[u8]) -> Option<Vec<Vec<u32>>> {
     })
 }
 
-// A table with fixed-size samples has no entries after the header.
-fn size_header(data: &[u8], len: u64) -> Option<(u32, usize)> {
+// A table with fixed-size samples has no entries after the header, so its samples have to fit the file.
+fn size_header(data: &[u8], len: u64, file_len: u64) -> Option<(u32, usize)> {
     let size = u32::from_be_bytes(data.get(4..8)?.try_into().ok()?);
     let count = u32::from_be_bytes(data.get(8..12)?.try_into().ok()?);
-    (len >= 12 && (size != 0 || (len - 12) / 4 >= u64::from(count))).then_some((size, count as usize))
+    let fits = match size {
+        0 => (len.checked_sub(12)?) / 4 >= u64::from(count),
+        size => len >= 12 && u64::from(size) * u64::from(count) <= file_len,
+    };
+    fits.then_some((size, count as usize))
 }
 
-fn skim_frame_sizes(file: &mut (impl Read + Seek), size: u64) -> Option<Vec<Vec<u32>>> {
+fn skim_frame_sizes(file: &mut (impl Read + Seek), size: u64, file_len: u64) -> Option<Vec<Vec<u32>>> {
     let index = skim_moov(file, size, Fields::AudioSizes)?;
     audio_tables(&index, |span| {
         let (at, len) = span.split_at_checked(8)?;
@@ -1210,7 +1219,7 @@ fn skim_frame_sizes(file: &mut (impl Read + Seek), size: u64) -> Option<Vec<Vec<
         file.seek(SeekFrom::Start(u64::from_be_bytes(at.try_into().ok()?))).ok()?;
         let mut header = [0; 12];
         file.read_exact(&mut header).ok()?;
-        let (size, count) = size_header(&header, len)?;
+        let (size, count) = size_header(&header, len, file_len)?;
         if size != 0 {
             return Some(vec![size; count]);
         }
@@ -1770,12 +1779,35 @@ mod tests {
         let fixed = track(b"soun", &[0, 300, 2]);
         let empty = track(b"soun", &[0, 0, 0]);
         let movie = boxed(b"moov", &[variable, video, fixed, empty].concat());
-        assert_eq!(read_frame_sizes(&movie).unwrap(), [vec![250, 257, 521], vec![300, 300], vec![]]);
+        assert_eq!(read_frame_sizes(&movie, 600).unwrap(), [vec![250, 257, 521], vec![300, 300], vec![]]);
         let short = boxed(b"moov", &track(b"soun", &[0, 0, 2, 250]));
-        assert!(read_frame_sizes(&short).is_none());
-        for data in [&movie, &short] {
-            assert_eq!(skim_frame_sizes(&mut std::io::Cursor::new(data), data.len() as u64), read_frame_sizes(data));
+        assert!(read_frame_sizes(&short, 600).is_none());
+        // two samples of 300 bytes don't fit a file of 599
+        assert!(read_frame_sizes(&movie, 599).is_none());
+        let huge = boxed(b"moov", &track(b"soun", &[0, 1, u32::MAX]));
+        assert!(read_frame_sizes(&huge, 600).is_none());
+        for data in [&movie, &short, &huge] {
+            for len in [599, 600] {
+                let skimmed = skim_frame_sizes(&mut std::io::Cursor::new(data), data.len() as u64, len);
+                assert_eq!(skimmed, read_frame_sizes(data, len));
+            }
         }
+    }
+
+    #[test]
+    fn a_box_longer_than_the_file_is_refused() {
+        let path = std::env::temp_dir().join(format!("clip-long-box-{}.mp4", std::process::id()));
+        // the second size brings the walk back to the start of the file if it wraps
+        for size in [u64::MAX - 8, u64::MAX - 15, 1 << 40] {
+            for kind in [b"moov", b"free"] {
+                let wide = [&1u32.to_be_bytes()[..], kind, &size.to_be_bytes()].concat();
+                std::fs::write(&path, [boxed(b"free", &[0; 8]), wide].concat()).unwrap();
+                assert!(probe(&path).is_err());
+                assert!(frame_sizes(&path).is_err());
+                assert!(defragment(&path).is_err());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1802,8 +1834,8 @@ mod tests {
         let index = skim_moov(&mut file, body.len() as u64, Fields::AudioSizes).unwrap();
         assert!(index.len() < 512);
         file.set_position(55);
-        let sizes = skim_frame_sizes(&mut file, body.len() as u64).unwrap();
-        assert_eq!(sizes, read_frame_sizes(&body).unwrap());
+        let sizes = skim_frame_sizes(&mut file, body.len() as u64, u64::MAX).unwrap();
+        assert_eq!(sizes, read_frame_sizes(&body, u64::MAX).unwrap());
         assert_eq!(sizes, [(0..count).collect::<Vec<_>>()]);
         let path = std::env::temp_dir().join(format!("clip-audio-tables-{}.mp4", std::process::id()));
         std::fs::write(&path, [boxed(b"free", &[0; 47]), body].concat()).unwrap();
@@ -1932,6 +1964,13 @@ mod tests {
         let into = moof(0).len() as u32 + 8;
         let media = [fill(&[2, 3], 0x12), fill(&[9, 9], 0x43)].concat();
         file.extend([moof(into), boxed(b"mdat", &media)].concat());
+        let path = std::env::temp_dir().join(format!("clip-endless-run-{}.mp4", std::process::id()));
+        let run = [full(b"tfhd", 0x2_0000, &be(2)), full(b"trun", 0, &be(u32::MAX))].concat();
+        let endless = boxed(b"moof", &boxed(b"traf", &run));
+        std::fs::write(&path, [&file[..start as usize], &endless, &boxed(b"mdat", &[0; 8])].concat()).unwrap();
+        assert!(defragment(&path).is_err(), "more samples than the file has bytes");
+        std::fs::remove_file(&path).unwrap();
+
         // Consuming earlier indexes in memory must never retire them on disk
         // if a complete later fragment has a malformed index.
         let path = std::env::temp_dir().join(format!("clip-defragment-{}.mp4", std::process::id()));

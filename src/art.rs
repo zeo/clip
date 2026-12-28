@@ -198,16 +198,27 @@ impl Drop for Handle {
 }
 
 /// The body of an https GET, with a bearer key when given. Redirects are followed by winhttp.
-/// On 127.0.0.1 the certificate isn't checked, since games there sign their own, and no redirect is
-/// followed, so that loose check never reaches past this pc.
-pub fn get(url: &str, key: Option<&str>) -> Result<Vec<u8>, String> {
+fn get(url: &str, key: Option<&str>) -> Result<Vec<u8>, String> {
+    https_get(url, key, false)
+}
+
+/// The body of an https GET from a game's own server on 127.0.0.1. The certificate isn't checked,
+/// since games there sign their own, and no redirect is followed, so that loose check never reaches
+/// past this pc.
+pub fn get_local(url: &str) -> Result<Vec<u8>, String> {
+    https_get(url, None, true)
+}
+
+fn https_get(url: &str, key: Option<&str>, local: bool) -> Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("only https")?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (host, port) = match host.split_once(':') {
         Some((host, port)) => (host, port.parse().map_err(|_| format!("{url} has a bad port"))?),
         None => (host, INTERNET_DEFAULT_HTTPS_PORT),
     };
-    let local = host == "127.0.0.1";
+    if local != (host == "127.0.0.1") {
+        return Err(format!("{url} is on the wrong side of this pc"));
+    }
     let headers = key.map(|key| HSTRING::from(format!("Authorization: Bearer {key}")));
     unsafe {
         let session = Handle::new(WinHttpOpen(
