@@ -341,7 +341,7 @@ fn list_with(
     marks: &Mutex<Marks>,
     thumbs: &Path,
     videos: &Mutex<Videos>,
-    probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
+    probe: impl Fn(&Path) -> std::io::Result<crate::save::Probe> + Sync,
 ) -> Vec<Clip> {
     // Snapshot ownership-sensitive file metadata, stars and marks together. Release
     // the lock before opening videos, so saves and star edits needn't wait on them.
@@ -356,27 +356,53 @@ fn list_with(
     clips
 }
 
+/// the most videos opened at once, which mostly wait on the drive
+const PROBES: usize = 8;
+
 /// fills in what only the videos themselves say, from the last listing where a file hasn't changed
 fn read_videos(
     clips: &mut [Clip],
     videos: &Mutex<Videos>,
-    mut probe: impl FnMut(&Path) -> std::io::Result<crate::save::Probe>,
+    probe: impl Fn(&Path) -> std::io::Result<crate::save::Probe> + Sync,
 ) {
     let known = std::mem::take(&mut *videos.lock().expect("videos poisoned"));
-    let mut listed = Videos::with_capacity(known.len());
     let mut folders = HashMap::new();
-    for clip in clips.iter_mut().filter(|clip| clip.kind == Kind::Clip) {
-        // read before the video, so one that changes in between is opened again next time
-        let key = clip.path.parent().zip(clip.path.file_name()).and_then(|(dir, name)| {
-            let changed = folders.entry(dir.to_owned()).or_insert_with(|| changes(dir)).get(name)?;
-            let mut hash = std::hash::DefaultHasher::new();
-            (&clip.path, clip.modified, clip.bytes, changed).hash(&mut hash);
-            Some(hash.finish())
-        });
-        let video = key.and_then(|key| known.get(&key).copied()).or_else(|| {
-            let info = probe(&clip.path).ok()?;
-            Some(Video { seconds: info.seconds, fps: info.fps, hdr: info.mastering.is_some() })
-        });
+    let mut found: Vec<(&mut Clip, Option<u64>, Option<Video>)> = clips
+        .iter_mut()
+        .filter(|clip| clip.kind == Kind::Clip)
+        .map(|clip| {
+            // read before the video, so one that changes in between is opened again next time
+            let key = clip.path.parent().zip(clip.path.file_name()).and_then(|(dir, name)| {
+                let changed = folders.entry(dir.to_owned()).or_insert_with(|| changes(dir)).get(name)?;
+                let mut hash = std::hash::DefaultHasher::new();
+                (&clip.path, clip.modified, clip.bytes, changed).hash(&mut hash);
+                Some(hash.finish())
+            });
+            (clip, key, key.and_then(|key| known.get(&key).copied()))
+        })
+        .collect();
+    let mut unread: Vec<_> = found.iter_mut().filter(|(.., video)| video.is_none()).collect();
+    // a few are read sooner than a thread starts
+    let threads = unread.len().div_ceil(16).min(PROBES);
+    let unread = Mutex::new(unread.iter_mut());
+    let next = || unread.lock().expect("unread poisoned").next();
+    let read = || {
+        while let Some((clip, _, video)) = next() {
+            *video = probe(&clip.path).ok().map(|info| Video {
+                seconds: info.seconds,
+                fps: info.fps,
+                hdr: info.mastering.is_some(),
+            });
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(read);
+        }
+        read();
+    });
+    let mut listed = Videos::with_capacity(found.len());
+    for (clip, key, video) in found {
         if let Some(video) = video {
             (clip.seconds, clip.fps, clip.hdr) = (video.seconds, video.fps, video.hdr);
             listed.extend(key.map(|key| (key, video)));
@@ -966,12 +992,13 @@ mod tests {
         let (videos, thumbs) = (Mutex::default(), folder.join("thumbs"));
         // the videos opened, and the length each listed one has
         let list = || {
-            let mut opened = Vec::new();
+            let opened = Mutex::new(Vec::new());
             let clips = list_with(&folder, &[], &Mutex::default(), &thumbs, &videos, |path| {
-                opened.push(path.to_owned());
+                opened.lock().unwrap().push(path.to_owned());
                 let seconds = std::fs::read_to_string(path)?.parse().map_err(std::io::Error::other)?;
                 Ok(crate::save::Probe { seconds, fps: 60.0, tracks: Vec::new(), mastering: None })
             });
+            let mut opened = opened.into_inner().unwrap();
             opened.sort();
             let length = |path: &Path| clips.iter().find(|clip| clip.path == path).map(|clip| clip.seconds);
             (opened, [length(&kept), length(&edited), length(&broken)])
@@ -1000,6 +1027,43 @@ mod tests {
         std::fs::remove_file(&edited).unwrap();
         assert_eq!(list(), (Vec::new(), [Some(1.0), None, None]));
         assert_eq!(videos.lock().unwrap().len(), 1, "a deleted video isn't kept");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_long_first_listing_opens_several_videos_at_once_and_a_short_one_doesn_t() {
+        let folder = std::env::temp_dir().join(format!("clip-probes-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let mut made = 0;
+        let mut list = |count: usize| {
+            for i in made..count {
+                std::fs::write(folder.join(format!("{i}.mp4")), i.to_string()).unwrap();
+            }
+            made = count;
+            let threads = Mutex::new(HashSet::new());
+            let videos = Mutex::default();
+            let clips = list_with(&folder, &[], &Mutex::default(), &folder.join("thumbs"), &videos, |path| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                // long enough for every thread to get one
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let seconds: f64 = std::fs::read_to_string(path)?.parse().map_err(std::io::Error::other)?;
+                if seconds == 7.0 {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                Ok(crate::save::Probe { seconds, fps: 60.0, tracks: Vec::new(), mastering: None })
+            });
+            assert_eq!(clips.len(), count);
+            for clip in &clips {
+                let i: f64 = clip.name.parse().unwrap();
+                let read = if i == 7.0 { (0.0, 0.0) } else { (i, 60.0) };
+                assert_eq!((clip.seconds, clip.fps), read);
+            }
+            assert_eq!(videos.lock().unwrap().len(), count - 1, "one that can't be read isn't kept");
+            threads.into_inner().unwrap()
+        };
+        assert_eq!(list(16), HashSet::from([std::thread::current().id()]));
+        let threads = list(300);
+        assert!((2..=PROBES).contains(&threads.len()), "{} threads", threads.len());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
