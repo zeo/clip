@@ -1,4 +1,6 @@
 <script module lang="ts">
+  // the numbers start over when the window loads again, so they go with when it did
+  const loaded = Date.now();
   let pages = 0;
 </script>
 
@@ -40,7 +42,7 @@
   // This component is keyed by the visit, whose operations can finish after it leaves.
   const owner = untrack(() => ({ visit, rewind }));
   // commands don't run in order, so the audio dropped on leaving goes by the page it was read for
-  const page = ++pages;
+  const page = [loaded, ++pages];
 
   type Lane = { name: string; audio: HTMLAudioElement; peaks: string; muted: boolean; solo: boolean };
   // as many as track_audio sends

@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::art::{self, Art};
 use crate::capture::Target;
+use crate::export::preview::Page;
 use crate::focus::{self, Follow};
 use crate::library::{self, Clip, Marks};
 use crate::ring::{room, Spool, IN_MEMORY, ROOM, SECOND};
@@ -736,9 +737,9 @@ fn commands(app: ceri::App) -> ceri::App {
         .blocking_json_command("image_still", ceri::command!(|path: PathBuf| image_still(shared()?, path)))
         .blocking_json_command(
             "track_audio",
-            ceri::command!(|path: PathBuf, page: u64| track_audio(shared()?, path, page)),
+            ceri::command!(|path: PathBuf, page: Page| track_audio(shared()?, path, page)),
         )
-        .blocking_json_command("drop_audio", ceri::command!(|page: u64| drop_audio(shared()?, Some(page))))
+        .blocking_json_command("drop_audio", ceri::command!(|page: Page| drop_audio(shared()?, Some(page))))
         .blocking_json_command(
             "export",
             ceri::command!(|path: PathBuf,
@@ -1987,14 +1988,14 @@ fn game_art(handle: &'static AppHandle, shared: &Shared, app: String) -> Result<
 }
 
 /// Decodes every audio track of a clip to its own wav, since the webview only plays the first.
-fn track_audio(shared: &Shared, path: PathBuf, page: u64) -> Result<Vec<crate::export::preview::Track>, String> {
+fn track_audio(shared: &Shared, path: PathBuf, page: Page) -> Result<Vec<crate::export::preview::Track>, String> {
     listed(shared, &path)?;
     let audio = shared.cache.join("audio");
     let wanted = shared.editing.open(page, &audio).map_err(|e| e.to_string())?;
     blocking(move || crate::export::preview::tracks(&path, &audio, || wanted.load(Ordering::Relaxed)))
 }
 
-fn drop_audio(shared: &Shared, page: Option<u64>) {
+fn drop_audio(shared: &Shared, page: Option<Page>) {
     shared.editing.leave(page, &shared.cache.join("audio"));
 }
 
