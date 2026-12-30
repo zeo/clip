@@ -231,7 +231,8 @@ impl Processes {
 
     // parent ids can loop once a parent exits and its id is reused, so the walk is bounded
     fn ancestors(&self, pid: u32) -> impl Iterator<Item = u32> + '_ {
-        std::iter::successors(self.0.get(&pid).map(|p| p.0), |p| self.0.get(p).map(|p| p.0)).take(64)
+        let parent = |pid: &u32| self.0.get(pid).map(|p| p.0).filter(|&parent| parent != 0);
+        std::iter::successors(parent(&pid), parent).take(64)
     }
 
     /// The topmost process of every tree of `names`, so a multi-process app is recorded once.
@@ -1379,6 +1380,13 @@ mod tests {
         unlink_reused(&mut running, &HashMap::from([(1, 5), (20, 300), (21, 200)]));
         let trees = assign(&[Source::Process(21), Source::Rest], &Processes(running), &[20, 21], 7);
         assert_eq!(trees, vec![vec![21], vec![20]]);
+    }
+
+    #[test]
+    fn a_child_with_a_lower_id_stays_in_the_feed_of_a_parent_whose_link_was_cut() {
+        // windows lists the idle process as 0, its own parent, which is where a cut link points
+        let running = processes(&[(0, 0, "[system process]"), (50, 0, "game.exe"), (40, 50, "game-audio.exe")]);
+        assert_eq!(assign(&[Source::Rest], &running, &[40, 50], 7), vec![vec![50]]);
     }
 
     #[test]
