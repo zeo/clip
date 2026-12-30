@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::{implement, Interface, Ref, Result, HRESULT, HSTRING};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, E_FAIL, FILETIME, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, E_FAIL, FILETIME, STILL_ACTIVE, S_OK,
+};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -17,7 +19,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -206,6 +210,25 @@ impl Processes {
         Self(processes)
     }
 
+    /// the processes `assign` has to know for `sources`. an exclude feed takes every app the one process lane
+    /// beside it doesn't, so all that matters is whether that lane's own process still runs
+    fn for_lanes(sources: &[Source]) -> Self {
+        let mut excludes = false;
+        let mut lane = None;
+        for source in sources {
+            match source {
+                Source::Except(_) => excludes = true,
+                Source::Process(pid) if lane.is_none() => lane = Some(*pid),
+                Source::Microphone { .. } => {}
+                _ => return Self::snapshot(),
+            }
+        }
+        if !excludes {
+            return Self::snapshot();
+        }
+        Self(lane.filter(|&pid| runs(pid)).map(|pid| (pid, (0, String::new()))).into_iter().collect())
+    }
+
     // parent ids can loop once a parent exits and its id is reused, so the walk is bounded
     fn ancestors(&self, pid: u32) -> impl Iterator<Item = u32> + '_ {
         std::iter::successors(self.0.get(&pid).map(|p| p.0), |p| self.0.get(p).map(|p| p.0)).take(64)
@@ -243,6 +266,20 @@ fn started(pid: u32) -> Option<u64> {
         let _ = CloseHandle(process);
         read.ok()?;
         Some((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+    }
+}
+
+/// whether `pid` is still running, as one that can't be opened may well be
+fn runs(pid: u32) -> bool {
+    unsafe {
+        let process = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => process,
+            Err(e) => return e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        };
+        let mut code = 0;
+        let read = GetExitCodeProcess(process, &mut code);
+        let _ = CloseHandle(process);
+        read.is_err() || code == STILL_ACTIVE.0 as u32
     }
 }
 
@@ -471,7 +508,7 @@ fn rescan(
 ) -> Result<Option<&'static str>> {
     let sources: Vec<Source> = channels.iter().map(|channel| channel.source.clone()).collect();
     let active = channels.iter().flat_map(|channel| channel.feeds.iter().map(|feed| feed.pid));
-    let (targets, mut apps) = targets(&sources, &Processes::snapshot(), std::process::id(), active, scan)?;
+    let (targets, mut apps) = targets(&sources, &Processes::for_lanes(&sources), std::process::id(), active, scan)?;
     let mut mic = false;
     for (channel, pids) in channels.iter_mut().zip(targets) {
         channel.retarget_with(&pids, &mut open);
@@ -1366,6 +1403,37 @@ mod tests {
         let trees = assign(&[Source::Process(13), Source::Except(13)], &fortnite(), &[9, 13, 15], 7);
         assert_eq!(trees, vec![vec![13], vec![13]]);
         assert_eq!(assign(&[Source::Except(20)], &processes(&[]), &[], 7), vec![vec![20]]);
+    }
+
+    #[test]
+    fn an_exclude_feed_needs_no_other_process_listed() {
+        let own = std::process::id();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mic = Source::Microphone { device: String::new(), hold: 0 };
+        for pid in [own, child.id()] {
+            let sources = [Source::Process(pid), Source::Except(pid), mic.clone()];
+            let needed = Processes::for_lanes(&sources);
+            assert_eq!(needed.0.keys().collect::<Vec<_>>(), [&pid]);
+            let trees = assign(&sources, &needed, &[], own);
+            assert_eq!(trees, vec![vec![pid], vec![pid], vec![MIC]]);
+            assert_eq!(trees, assign(&sources, &Processes::snapshot(), &[], own));
+        }
+        // the handle kept here holds on to the id of a process that's gone
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = [Source::Process(child.id()), Source::Except(child.id())];
+        assert!(Processes::for_lanes(&gone).0.is_empty() && !runs(0));
+        assert!(Processes::for_lanes(&[Source::Except(own), mic.clone()]).0.is_empty());
+        // lanes that follow apps still get the whole tree
+        for source in [Source::Rest, Source::Named(vec!["discord.exe".into()])] {
+            assert!(Processes::for_lanes(&[Source::Process(own), source]).0.len() > 1);
+        }
+        assert!(Processes::for_lanes(&[Source::Process(own), mic]).0.len() > 1);
     }
 
     #[test]
