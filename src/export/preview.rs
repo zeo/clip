@@ -2,7 +2,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Media::MediaFoundation::IMFSourceReader;
@@ -23,25 +23,29 @@ const MAX_PAGE: usize = 1024 * BLOCK;
 const BATCH: usize = 64 * MAX_PAGE;
 const DECODERS: usize = 4;
 
-/// a clip page, by when the window loaded and its number since then, which starts over with the window
-pub type Page = (u64, u64);
-
-/// the last clip page to open or be left, and while it's open whether it still wants the tracks in the cache
+/// whose tracks are in the cache. commands don't run in order and a window can go while its commands wait,
+/// so a page takes a turn before it asks for tracks, and only the latest turn counts
 #[derive(Default)]
-pub struct Editing(Mutex<(Page, Option<Arc<AtomicBool>>)>);
+pub struct Editing {
+    turns: AtomicU64,
+    /// the last turn to open or be left, and while it's open whether it still wants its tracks
+    last: Mutex<(u64, Option<Arc<AtomicBool>>)>,
+}
 
 impl Editing {
-    /// empties `audio` for the tracks of `page` and stops the decode before it. commands don't run in
-    /// order, so a page can get here after it was left, and is refused
-    pub fn open(&self, page: Page, audio: &Path) -> io::Result<Arc<AtomicBool>> {
+    /// a number above every one before it, from any window
+    pub fn turn(&self) -> u64 {
+        self.turns.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// empties `audio` for the tracks of `turn` and stops the decode before it, unless that turn is over
+    pub fn open(&self, turn: u64, audio: &Path) -> io::Result<Arc<AtomicBool>> {
         let wanted = Arc::new(AtomicBool::new(true));
-        let mut editing = self.0.lock().expect("editing poisoned");
-        let (last, open) = &mut *editing;
-        if page.0 == last.0 && (page.1 < last.1 || page.1 == last.1 && open.is_none()) {
+        let mut last = self.last.lock().expect("editing poisoned");
+        if turn <= last.0 {
             return Err(io::Error::other("the clip was left"));
         }
-        *last = page;
-        if let Some(before) = open.replace(wanted.clone()) {
+        if let (_, Some(before)) = std::mem::replace(&mut *last, (turn, Some(wanted.clone()))) {
             before.store(false, Ordering::Relaxed);
         }
         let _ = std::fs::remove_dir_all(audio);
@@ -49,20 +53,15 @@ impl Editing {
         Ok(wanted)
     }
 
-    /// stops decoding for `page`, or for whichever is open, and deletes its tracks. a page left for another
-    /// clip can say so after that clip's page opened, whose tracks stay
-    pub fn leave(&self, page: Option<Page>, audio: &Path) {
-        let mut editing = self.0.lock().expect("editing poisoned");
-        let (last, open) = &mut *editing;
-        if let Some(page) = page {
-            // a page of a window that's gone has no say over the one that's open
-            let stays = if page.0 == last.0 { page.1 < last.1 } else { open.is_some() };
-            if stays {
-                return;
-            }
-            *last = page;
+    /// stops decoding for `turn`, or for every turn taken so far, and deletes its tracks. a page left for
+    /// another clip can say so after that clip's page opened, whose tracks stay
+    pub fn leave(&self, turn: Option<u64>, audio: &Path) {
+        let mut last = self.last.lock().expect("editing poisoned");
+        let turn = turn.unwrap_or_else(|| self.turns.load(Ordering::Relaxed));
+        if turn < last.0 {
+            return;
         }
-        if let Some(wanted) = open.take() {
+        if let (_, Some(wanted)) = std::mem::replace(&mut *last, (turn, None)) {
             wanted.store(false, Ordering::Relaxed);
             let _ = std::fs::remove_dir_all(audio);
         }
@@ -510,24 +509,23 @@ mod tests {
     fn leaving_a_clip_deletes_its_audio_but_not_the_next_one_s() {
         let audio = std::env::temp_dir().join(format!("clip-leaving-{}", std::process::id()));
         let editing = Editing::default();
-        let first = editing.open((9, 1), &audio).unwrap();
+        let [one, two, three] = std::array::from_fn(|_| editing.turn());
+        let first = editing.open(one, &audio).unwrap();
         std::fs::write(audio.join("0 0.wav"), b"first").unwrap();
-        let second = editing.open((9, 2), &audio).unwrap();
+        let second = editing.open(two, &audio).unwrap();
         assert!(!first.load(Ordering::Relaxed) && second.load(Ordering::Relaxed));
         assert_eq!(std::fs::read_dir(&audio).unwrap().count(), 0);
         let track = audio.join("1 0.wav");
         std::fs::write(&track, b"second").unwrap();
         // the first page's leave arrives after the second page opened
-        editing.leave(Some((9, 1)), &audio);
+        editing.leave(Some(one), &audio);
         assert!(second.load(Ordering::Relaxed) && track.is_file());
-        editing.leave(Some((9, 2)), &audio);
+        editing.leave(Some(two), &audio);
         assert!(!second.load(Ordering::Relaxed) && !audio.exists());
-        // the same page reads its tracks again after a replace, and closing the window leaves any page
-        let before = editing.open((9, 3), &audio).unwrap();
-        let after = editing.open((9, 3), &audio).unwrap();
-        assert!(!before.load(Ordering::Relaxed) && after.load(Ordering::Relaxed));
+        // closing the window leaves any page
+        let third = editing.open(three, &audio).unwrap();
         editing.leave(None, &audio);
-        assert!(!after.load(Ordering::Relaxed) && !audio.exists());
+        assert!(!third.load(Ordering::Relaxed) && !audio.exists());
         editing.leave(None, &audio);
     }
 
@@ -535,30 +533,46 @@ mod tests {
     fn a_clip_opened_after_it_was_left_is_refused() {
         let audio = std::env::temp_dir().join(format!("clip-late-{}", std::process::id()));
         let editing = Editing::default();
+        let [one, two, three, four] = std::array::from_fn(|_| editing.turn());
         // the only page is left before its open arrives
-        editing.leave(Some((9, 1)), &audio);
-        assert!(editing.open((9, 1), &audio).is_err() && !audio.exists());
-        let third = editing.open((9, 3), &audio).unwrap();
+        editing.leave(Some(one), &audio);
+        assert!(editing.open(one, &audio).is_err() && !audio.exists());
+        let third = editing.open(three, &audio).unwrap();
         let track = audio.join("0 0.wav");
         std::fs::write(&track, b"third").unwrap();
-        assert!(editing.open((9, 2), &audio).is_err());
-        editing.leave(Some((9, 2)), &audio);
+        assert!(editing.open(two, &audio).is_err());
+        editing.leave(Some(two), &audio);
         assert!(third.load(Ordering::Relaxed) && track.is_file());
         // a page left while the one before it is still open takes that one's tracks along
-        editing.leave(Some((9, 4)), &audio);
+        editing.leave(Some(four), &audio);
         assert!(!third.load(Ordering::Relaxed) && !audio.exists());
-        assert!(editing.open((9, 3), &audio).is_err() && editing.open((9, 4), &audio).is_err());
+        assert!(editing.open(three, &audio).is_err() && editing.open(four, &audio).is_err());
+    }
 
-        // the numbers start over in a window that loads again, whatever the clock says and whether
-        // or not the last one closed
-        let fifth = editing.open((9, 5), &audio).unwrap();
-        let again = editing.open((8, 1), &audio).unwrap();
-        assert!(!fifth.load(Ordering::Relaxed));
-        editing.leave(Some((9, 5)), &audio);
-        assert!(again.load(Ordering::Relaxed) && audio.exists());
+    #[test]
+    fn a_window_that_is_gone_can_t_touch_the_next_one_s_audio() {
+        let audio = std::env::temp_dir().join(format!("clip-gone-{}", std::process::id()));
+        let editing = Editing::default();
+        let [open, late, left] = std::array::from_fn(|_| editing.turn());
+        let before = editing.open(open, &audio).unwrap();
+        // the window loads again without having closed, and its first clip opens
+        let again = editing.open(editing.turn(), &audio).unwrap();
+        let track = audio.join("0 0.wav");
+        std::fs::write(&track, b"again").unwrap();
+        assert!(!before.load(Ordering::Relaxed));
+        assert!(editing.open(late, &audio).is_err());
+        editing.leave(Some(left), &audio);
+        editing.leave(Some(open), &audio);
+        assert!(again.load(Ordering::Relaxed) && track.is_file());
+
+        // the window closes with a clip whose request is still on its way
+        let late = editing.turn();
         editing.leave(None, &audio);
-        let reopened = editing.open((10, 1), &audio).unwrap();
-        assert!(!again.load(Ordering::Relaxed) && reopened.load(Ordering::Relaxed));
+        assert!(!again.load(Ordering::Relaxed) && !audio.exists());
+        assert!(editing.open(late, &audio).is_err() && !audio.exists());
+        let reopened = editing.open(editing.turn(), &audio).unwrap();
+        editing.leave(Some(late), &audio);
+        assert!(reopened.load(Ordering::Relaxed) && audio.exists());
         editing.leave(None, &audio);
     }
 

@@ -1,9 +1,3 @@
-<script module lang="ts">
-  // the numbers start over when the window loads again, so they go with when it did
-  const loaded = Date.now();
-  let pages = 0;
-</script>
-
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { appWindow, fileSrc, invoke, listen } from './host';
@@ -41,8 +35,6 @@
   } = $props();
   // This component is keyed by the visit, whose operations can finish after it leaves.
   const owner = untrack(() => ({ visit, rewind }));
-  // commands don't run in order, so the audio dropped on leaving goes by the page it was read for
-  const page = [loaded, ++pages];
 
   type Lane = { name: string; audio: HTMLAudioElement; peaks: string; muted: boolean; solo: boolean };
   // as many as track_audio sends
@@ -79,6 +71,8 @@
   let listed = $state<number | null>(null);
   let loads = 0;
   let closed = false;
+  // commands don't run in order, so the tracks go by the turn they were asked for in
+  let turn: Promise<number> | undefined;
   let playback: ReturnType<typeof preparePlayers> | undefined;
   let dropping: ReturnType<typeof setTimeout> | undefined;
   let mix = $state(true);
@@ -162,7 +156,7 @@
       loads++;
       cancelFollow();
       release();
-      invoke('drop_audio', { page }).catch(() => {});
+      turn?.then((turn) => invoke('drop_audio', { turn })).catch(() => {});
       lanes = [];
       // stepping to the next clip keeps the screen filled, anything else gives the window back
       if (full) setTimeout(() => document.querySelector('.theater.full') || appWindow.setFullscreen(false));
@@ -177,7 +171,8 @@
     release();
     [lanes, listed, audioError, loading] = [[], null, '', true];
     try {
-      const tracks = await invoke<Track[]>('track_audio', { path: clip.path, page });
+      turn = invoke<number>('audio_turn');
+      const tracks = await invoke<Track[]>('track_audio', { path: clip.path, turn: await turn });
       if (ticket !== loads) return;
       listed = tracks.length;
       // streamed from the cache, since a long clip's tracks decoded whole run to gigabytes
