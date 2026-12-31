@@ -343,16 +343,17 @@ pub fn onsets(path: &std::path::Path) -> Result<(Vec<i64>, Vec<i64>)> {
 }
 
 pub fn each_sample(reader: &IMFSourceReader, stream: u32, mut visit: impl FnMut(i64, &[u8])) -> Result<()> {
-    each_sample_while(reader, stream, |time, data| {
+    each_sample_while(reader, stream, 0, |time, data| {
         visit(time, data);
         true
     })
 }
 
-/// [`each_sample`] for as long as `visit` wants more, failing with E_ABORT once it doesn't
+/// [`each_sample`] from about `start` and for as long as `visit` wants more, failing with E_ABORT once it doesn't
 pub fn each_sample_while(
     reader: &IMFSourceReader,
     stream: u32,
+    start: i64,
     mut visit: impl FnMut(i64, &[u8]) -> bool,
 ) -> Result<()> {
     unsafe {
@@ -360,7 +361,7 @@ pub fn each_sample_while(
         reader.SetStreamSelection(stream, true)?;
         reader.SetCurrentPosition(
             &windows::core::GUID::zeroed(),
-            &windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(0i64),
+            &windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(start),
         )?;
         loop {
             let (mut flags, mut time, mut sample) = (0, 0, None);

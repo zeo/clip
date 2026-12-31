@@ -85,7 +85,11 @@ fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
     Ok(pcm)
 }
 
-/// reads `stream` as far as the last of `spans` goes, or until the job is cancelled
+/// how long before a cut its sound is read from, as a decoder's first frames after a jump lack the ones
+/// they build on, and their times can round to a sample less
+const LEAD: i64 = SECOND;
+
+/// reads the part of `stream` that `spans` lie in, or less once the job is cancelled
 fn read_spans(
     job: &Job,
     reader: &IMFSourceReader,
@@ -93,20 +97,29 @@ fn read_spans(
     spans: &[(i64, i64)],
     put: &mut dyn FnMut(i64, &[u8]),
 ) -> Result<()> {
+    let from = spans.iter().map(|&(first, _)| first).min().unwrap_or(0);
     let until = spans.iter().map(|&(first, span)| first + span).max().unwrap_or(0);
-    let mut done = false;
-    let read = each_sample_while(reader, stream, |time, data| {
-        done = time >= until || job.cancelled();
-        if !done {
-            put(time, data);
+    let mut start = (from - LEAD).max(0);
+    loop {
+        // a jump may land anywhere, also past the end, and then the track is read from its start
+        let (mut landed, mut done) = (start == 0, false);
+        let read = each_sample_while(reader, stream, start, |time, data| {
+            landed |= time <= from - LEAD / 2;
+            done = !landed || time >= until || job.cancelled();
+            if !done {
+                put(time, data);
+            }
+            !done
+        });
+        if done {
+            // no new type or position is taken while this read's requests are still out
+            unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32)? };
         }
-        !done
-    });
-    if done {
-        // the next track's type and position are refused while this one's requests are still out
-        return unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
+        if landed {
+            return if done { Ok(()) } else { read };
+        }
+        start = 0;
     }
-    read
 }
 
 fn pcm_bytes(t: i64) -> usize {

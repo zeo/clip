@@ -87,7 +87,7 @@ pub fn tracks(path: &Path, audio: &Path, wanted: impl Fn() -> bool + Sync) -> Re
             let path = audio.join(format!("{id} {i}.wav"));
             let peaks = super::decode_to_pcm(reader, *stream).map_err(super::unreadable).and_then(|()| {
                 cache(&path, |put| {
-                    crate::sync::each_sample_while(reader, *stream, |time, data| {
+                    crate::sync::each_sample_while(reader, *stream, 0, |time, data| {
                         put(time, data);
                         wanted() && broken.get().is_none()
                     })
@@ -678,7 +678,7 @@ mod tests {
         }
 
         #[test]
-        fn a_cut_s_sound_is_read_only_up_to_its_end_and_only_in_its_tracks() {
+        fn a_cut_s_sound_is_read_only_around_it_and_only_in_its_tracks() {
             use crate::export::{append_span, kept_samples, pcm_bytes, read_spans, walk_tracks, Job};
 
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -717,7 +717,7 @@ mod tests {
                     })
                     .unwrap();
                     assert!(alike(&heard, &expected), "changed samples in track {i}");
-                    assert!(!crate::export::silent(&heard));
+                    assert_eq!(crate::export::silent(&heard), full[i].1.len() < pcm_bytes(spans[0].0));
                     Ok(())
                 })
                 .unwrap();
@@ -726,8 +726,14 @@ mod tests {
             // a tone sounds every other second, and the seconds between are silent
             let early = check(&source, &[0, 1], &[(5 * SECOND, SECOND / 2), (SECOND, 3 * SECOND / 2)]);
             assert!(early.iter().all(|&read| read < pcm_bytes(6 * SECOND)));
-            let one = check(&source, &[1], &[(4 * SECOND, SECOND)]);
-            assert!(one[0] == 0 && one[1] > 0 && one[1] < pcm_bytes(6 * SECOND));
+            let late = check(&source, &[1], &[(24 * SECOND, 5 * SECOND / 2)]);
+            assert!(late[0] == 0 && late[1] > 0 && late[1] < pcm_bytes(6 * SECOND));
+
+            // a track that ends long before the cut
+            let short = scratch.0.join("short.wav");
+            let pcm = [7u8, 1, 2, 3].repeat(2 * RATE as usize);
+            std::fs::write(&short, [header(pcm.len() as u32), pcm].concat()).unwrap();
+            check(&short, &[0], &[(24 * SECOND, SECOND)]);
             assert_eq!(walk_tracks(&source, &[0, 2], |_, _, _, _| Ok(())).unwrap_err(), "the clip has no track 2");
 
             // a cancel doesn't wait for the end of the track
@@ -759,7 +765,7 @@ mod tests {
                         budget.is_none_or(|limit| work.pcm < limit)
                     };
                     let decoded = if budget.is_some() {
-                        crate::sync::each_sample_while(reader, stream, visit)
+                        crate::sync::each_sample_while(reader, stream, 0, visit)
                     } else {
                         crate::sync::each_sample(reader, stream, |time, data| {
                             visit(time, data);
