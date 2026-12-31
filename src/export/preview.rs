@@ -670,6 +670,82 @@ mod tests {
             crate::save::write_mp4(path, &video, format, &audio, &["low", "high"], None).unwrap();
         }
 
+        // a decoder may dither, a few steps of the 8000 the tones reach
+        fn alike(a: &[u8], b: &[u8]) -> bool {
+            let samples =
+                |pcm: &[u8]| pcm.as_chunks::<2>().0.iter().map(|&s| i16::from_le_bytes(s)).collect::<Vec<_>>();
+            a.len() == b.len() && samples(a).iter().zip(samples(b)).all(|(a, b)| a.abs_diff(b) <= 4)
+        }
+
+        #[test]
+        fn a_cut_s_sound_is_read_only_up_to_its_end_and_only_in_its_tracks() {
+            use crate::export::{append_span, kept_samples, pcm_bytes, read_spans, walk_tracks, Job};
+
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.unwrap();
+            let scratch = Scratch(std::env::temp_dir().join(format!("clip-cut-audio-{}", std::process::id())));
+            std::fs::create_dir(&scratch.0).unwrap();
+            let source = scratch.0.join("generated.mp4");
+            seed(&source);
+            let stop = AtomicBool::new(false);
+            let job = Job { cancel: Some(&stop), ..Default::default() };
+            // whether each track is read, and that it gives what the whole one holds in `spans`
+            let check = |source: &Path, chosen: &[usize], spans: &[(i64, i64)]| {
+                let full = crate::export::tracks(source).unwrap();
+                let mut read = Vec::new();
+                walk_tracks(source, chosen, |reader, stream, name, selected| {
+                    let i = read.len();
+                    assert_eq!((name, selected), (full[i].0.clone(), chosen.contains(&i)));
+                    read.push(0);
+                    if !selected {
+                        return Ok(());
+                    }
+                    let mut kept = kept_samples(spans, |put| {
+                        read_spans(&job, reader, stream, spans, &mut |time, data| {
+                            read[i] += data.len();
+                            put(time, data);
+                        })
+                    })
+                    .unwrap();
+                    kept.pad();
+                    let mut expected = Vec::new();
+                    spans.iter().for_each(|&span| append_span(&mut expected, &full[i].1, span));
+                    let mut heard = Vec::new();
+                    kept.chunks(|_, data| {
+                        heard.extend_from_slice(data);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert!(alike(&heard, &expected), "changed samples in track {i}");
+                    assert!(!crate::export::silent(&heard));
+                    Ok(())
+                })
+                .unwrap();
+                read
+            };
+            // a tone sounds every other second, and the seconds between are silent
+            let early = check(&source, &[0, 1], &[(5 * SECOND, SECOND / 2), (SECOND, 3 * SECOND / 2)]);
+            assert!(early.iter().all(|&read| read < pcm_bytes(6 * SECOND)));
+            let one = check(&source, &[1], &[(4 * SECOND, SECOND)]);
+            assert!(one[0] == 0 && one[1] > 0 && one[1] < pcm_bytes(6 * SECOND));
+            assert_eq!(walk_tracks(&source, &[0, 2], |_, _, _, _| Ok(())).unwrap_err(), "the clip has no track 2");
+
+            // a cancel doesn't wait for the end of the track
+            walk_tracks(&source, &[0], |reader, stream, _, selected| {
+                let mut packets = 0;
+                if selected {
+                    read_spans(&job, reader, stream, &[(0, 30 * SECOND)], &mut |_, _| {
+                        packets += 1;
+                        stop.store(packets == 3, Ordering::Relaxed);
+                    })
+                    .unwrap();
+                    assert_eq!(packets, 3);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
         fn measure(source: &Path, dir: &Path, budget: Option<usize>) -> (Result<Vec<Track>, String>, Work) {
             let mut work = Work::default();
             let mut made = Vec::new();

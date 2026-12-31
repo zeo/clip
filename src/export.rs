@@ -17,7 +17,7 @@ use crate::audio::{audio_type, Aac, AAC_BYTES_PER_SECOND, BLOCK, RATE};
 use crate::capture::Converter;
 use crate::encode::{Codec, Encoder, Format, Purpose};
 use crate::ring::{Packet, SECOND};
-use crate::sync::each_sample;
+use crate::sync::{each_sample, each_sample_while};
 
 pub mod preview;
 
@@ -43,15 +43,15 @@ fn walk_tracks(
 ) -> std::result::Result<(), String> {
     let reader = open(path).map_err(unreadable)?;
     let streams = named_streams(&reader, path)?;
-    let invalid = tracks.iter().find(|&&i| i >= streams.len());
-    for (i, (stream, name)) in streams.into_iter().enumerate() {
-        // Still decode every lane: a read error takes precedence over an invalid selection.
-        let selected = invalid.is_none() && tracks.contains(&i);
-        decode_to_pcm(&reader, stream).map_err(unreadable)?;
-        each(&reader, stream, name, selected)?;
-    }
-    if let Some(i) = invalid {
+    if let Some(i) = tracks.iter().find(|&&i| i >= streams.len()) {
         return Err(format!("the clip has no track {i}"));
+    }
+    for (i, (stream, name)) in streams.into_iter().enumerate() {
+        let selected = tracks.contains(&i);
+        if selected || tracks.is_empty() {
+            decode_to_pcm(&reader, stream).map_err(unreadable)?;
+        }
+        each(&reader, stream, name, selected)?;
     }
     Ok(())
 }
@@ -83,6 +83,30 @@ fn decode(reader: &IMFSourceReader, stream: u32) -> Result<Vec<u8>> {
         pcm.extend_from_slice(data);
     })?;
     Ok(pcm)
+}
+
+/// reads `stream` as far as the last of `spans` goes, or until the job is cancelled
+fn read_spans(
+    job: &Job,
+    reader: &IMFSourceReader,
+    stream: u32,
+    spans: &[(i64, i64)],
+    put: &mut dyn FnMut(i64, &[u8]),
+) -> Result<()> {
+    let until = spans.iter().map(|&(first, span)| first + span).max().unwrap_or(0);
+    let mut done = false;
+    let read = each_sample_while(reader, stream, |time, data| {
+        done = time >= until || job.cancelled();
+        if !done {
+            put(time, data);
+        }
+        !done
+    });
+    if done {
+        // the next track's type and position are refused while this one's requests are still out
+        return unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
+    }
+    read
 }
 
 fn pcm_bytes(t: i64) -> usize {
@@ -373,21 +397,23 @@ pub fn trim(
     if !tracks.is_empty() {
         walk_tracks(source, tracks, |reader, stream, name, selected| {
             job.check()?;
-            let cuts = if selected && audio.is_ok() { spans.as_slice() } else { &[] };
-            if wide && selected {
-                let lane = all.len();
-                cut_samples(cuts, |put| each_sample(reader, stream, put), |at, part| sum.add(lane, at, part))
-                    .map_err(unreadable)?;
+            if !selected || audio.is_err() {
                 all.push((name, Cut::default()));
                 return Ok(());
             }
-            let mut pcm = kept_samples(cuts, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
+            let read = |put: &mut dyn FnMut(i64, &[u8])| read_spans(job, reader, stream, &spans, put);
+            if wide {
+                let lane = all.len();
+                cut_samples(&spans, read, |at, part| sum.add(lane, at, part)).map_err(unreadable)?;
+                all.push((name, Cut::default()));
+                return job.check();
+            }
+            let mut pcm = kept_samples(&spans, read).map_err(unreadable)?;
             job.check()?;
             pcm.pad();
             all.push((name, pcm));
-            if selected && !combine {
-                // Don't retain decoded PCM while reading the next lane. Defer
-                // encoder errors until all streams have passed the read checks.
+            if !combine {
+                // Don't retain decoded PCM while reading the next lane.
                 encode_ready(&mut audio, tracks, all.len(), |index| {
                     encode_audio(job, aac_rate, |put| separate_chunks(&mut all, tracks, index, put))
                 });
@@ -576,7 +602,8 @@ pub fn join(clips: &[std::path::PathBuf], out: &Path, job: &Job) -> std::result:
                 lanes.push((name, Joined { pages: Vec::new(), length }));
                 lanes.len() - 1
             });
-            lanes[lane].1.append(base, *span, |put| each_sample(reader, stream, put)).map_err(unreadable)?;
+            let read = |put: &mut dyn FnMut(i64, &[u8])| read_spans(job, reader, stream, &[*span], put);
+            lanes[lane].1.append(base, *span, read).map_err(unreadable)?;
             taken.push(lane);
             Ok(())
         })?;
