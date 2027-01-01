@@ -2,6 +2,23 @@
 
 dates are release-tag dates.
 
+## [0.1.11] - 2027-01-02
+
+### changes
+- a hotkey is answered at once while a game keeps every core busy. clip runs at high priority for up to half a second to take a save and up to 1.5 s for a screenshot, which can cost the game a few frames
+- exports and joins read the sound only from a second before the cut to its end, and only in the tracks that go in, so a short cut from a long clip finishes much sooner
+- opening a clip reads its tracks side by side, so sound and export are ready sooner
+- the first clip list after clip starts reads eight videos at a time
+- while recording, clip looks only at the game's own process unless Discord or a picked app has a track of its own
+
+### fixes
+- leaving a clip, closing the window or quitting deletes the audio decoded for the editor, which took 23 MB for a 30 second clip with four tracks
+- stepping quickly between clips, or reopening the window, no longer leaves the open clip without sound
+- cancel stops an export or a join while its sound is being read
+- a muted track that can't be read no longer fails the export
+- a program's sound is no longer recorded twice when the program that started it is gone
+- a broken mp4 can't make clip ask for an impossible amount of memory or read the file forever
+
 ## [0.1.10] - 2026-12-27
 
 ### fixes
