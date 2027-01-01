@@ -24,7 +24,7 @@ mod update;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -370,11 +370,22 @@ impl Session {
         let start = packets.first().map_or(0, |p| p.pts);
         let from = if seconds.is_some() { start } else { i64::MIN };
         let audio: Vec<_> = self.rings.iter().map(|ring| ring.lock().expect("ring poisoned").since(from)).collect();
+        app::outrank(false);
         let bytes = packets.iter().map(|p| p.len).sum();
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
         save::write_held(out, &packets, self.format, &audio, &names, self.mastering)
             .map_err(|e| format!("saving failed: {e}"))?;
         Ok(Saved { seconds: (end - start) as f64 / SECOND as f64, frames: packets.len(), bytes, start })
+    }
+
+    /// waits for the buffer to reach the present when its threads had no core for a while, half a second at most.
+    /// it always trails by a few frames, which a clip goes without
+    pub fn catch_up(&self) {
+        let (now, asked) = (self.clock.now(), Instant::now());
+        let behind = || self.ring.lock().expect("ring poisoned").end().is_some_and(|end| end < now - SECOND / 4);
+        while behind() && asked.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The next frame the game draws, as captured.
@@ -397,6 +408,7 @@ impl Session {
                 .next()
                 .ok_or("nothing is recorded yet")?
         };
+        app::outrank(false);
         let first = first.load().map_err(|e| format!("can't read the buffer back: {e}"))?;
         let writer = save::Writer::open(out, &first, self.format, self.rings.len(), true)
             .map_err(|e| format!("can't start the recording: {e}"))?;

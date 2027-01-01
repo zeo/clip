@@ -25,7 +25,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, SetPriorityClass, SetThreadPriority,
+    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, VK_F10, VK_F9,
@@ -1107,7 +1108,9 @@ fn record(
     let shoot = |recording: &Recording| {
         let folder = settings.lock().expect("settings poisoned").folder.clone();
         let dir = folder.join(&recording.app);
-        let taken = recording.session.still().and_then(|still| {
+        let still = hurried(|| recording.session.still());
+        outrank(false);
+        let taken = still.and_then(|still| {
             std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
             let out = free(&dir, "", "png");
             let (width, height) = (still.width, still.height);
@@ -1125,6 +1128,7 @@ fn record(
     };
     let mut taping: Option<Taping> = None;
     let stop_tape = |taping: Taping, why: Option<&str>| {
+        outrank(false);
         let Taping { tape, app: game, window, out, .. } = taping;
         taping_since.set(0);
         match tape.finish() {
@@ -1366,6 +1370,7 @@ fn record(
             WM_HOTKEY if pressed(&msg).is_some_and(|(action, _)| action == Action::Rewind) => {
                 match &current {
                     Ok(recording) => {
+                        hurried(|| recording.session.catch_up());
                         let marked = pending.as_ref().filter(|p| Rc::ptr_eq(&p.recording, recording));
                         // a buffer on disk rewinds its last part, the whole one can still be saved
                         let seconds = (recording.session.buffer() > IN_MEMORY).then_some(IN_MEMORY);
@@ -1415,6 +1420,7 @@ fn record(
                 match &current {
                     // a save while a marked clip waits keeps its marks, and the marked clip still comes
                     Ok(recording) => {
+                        hurried(|| recording.session.catch_up());
                         let marked = pending.as_ref().filter(|p| Rc::ptr_eq(&p.recording, recording));
                         save(recording, marked.map_or(&[], |p| &p.marks), seconds, "");
                     }
@@ -1461,7 +1467,29 @@ fn recorder_message(msg: &mut MSG, timer: &mut usize, paused: bool, taping: bool
             return true;
         }
     }
-    unsafe { GetMessageW(msg, None, 0, 0) }.0 > 0
+    outrank(true);
+    let more = unsafe { GetMessageW(msg, None, 0, 0) }.0 > 0;
+    if msg.message != WM_HOTKEY {
+        outrank(false);
+    }
+    more
+}
+
+/// puts this thread ahead of every ordinary one, or back to clip's below normal. the recorder waits ahead and
+/// stays there from a press until it has the moment: with a game on every core windows can leave a below normal
+/// thread without one for seconds, and the press would get whatever is in the buffer by then
+pub fn outrank(on: bool) {
+    let priority = if on { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_NORMAL };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
+/// does `work` with every thread of clip ahead of ordinary programs, for what a press needs from the threads that
+/// capture and encode
+fn hurried<T>(work: impl FnOnce() -> T) -> T {
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+    let done = work();
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+    done
 }
 
 /// Whether a session that ended on its own starts again, which it does three times a minute at most.
@@ -2511,6 +2539,9 @@ fn windowed_apps() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Threading::{
+        GetPriorityClass, GetThreadPriority, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    };
 
     #[test]
     fn revisiting_preferences_keeps_one_copy_of_each_offered_folder() {
@@ -2615,6 +2646,69 @@ mod tests {
         assert_eq!(step(true, false), 0);
         assert_ne!(step(false, false), 0);
         assert_eq!(step(true, false), 0);
+    }
+
+    #[test]
+    fn a_press_runs_ahead_of_ordinary_threads_until_its_moment_is_taken() {
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let (mut msg, mut timer) = (MSG::default(), 0);
+        let mut next = |message| {
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), message, WPARAM(SAVE), LPARAM(0)) }.unwrap();
+            assert!(recorder_message(&mut msg, &mut timer, true, false));
+            assert_eq!(msg.message, message);
+            priority()
+        };
+        let _ = unsafe { PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE) };
+        assert_eq!(next(WM_RESTART), THREAD_PRIORITY_NORMAL.0);
+        // kept from before the wait, as a thread without a core can't raise itself
+        assert_eq!(next(WM_HOTKEY), THREAD_PRIORITY_TIME_CRITICAL.0);
+
+        let (clock, codec) = (crate::ring::Clock::start(), crate::encode::Codec::H264);
+        let session = Session {
+            clock,
+            summary: String::new(),
+            on_cpu: false,
+            buffer: 1,
+            short: None,
+            spool: None,
+            format: crate::encode::Format { width: 2, height: 2, fps: 1, bitrate: 1, codec },
+            mastering: None,
+            names: Vec::new(),
+            ring: Arc::new(Mutex::new(crate::ring::Ring::new(60 * SECOND))),
+            rings: Vec::new(),
+            stop: Default::default(),
+            shots: Default::default(),
+            video: None,
+            died: Default::default(),
+            sound: None,
+        };
+        let packet = |pts| crate::ring::Packet { pts, duration: SECOND / 60, key: true, data: vec![0] };
+        crate::ring::Keep::memory().fill(&session.ring, vec![packet(-2 * SECOND)]);
+        // neither can write a file there, which they only try once they have the moment
+        let nowhere = Path::new("no such folder/clip.mp4");
+        assert!(session.save(nowhere, None).is_err());
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+        assert_eq!(next(WM_HOTKEY), THREAD_PRIORITY_TIME_CRITICAL.0);
+        assert!(session.tape(nowhere).is_err());
+        assert_eq!(priority(), THREAD_PRIORITY_NORMAL.0);
+
+        // a capture that had no core for two seconds gives what it owes before the press goes on
+        let class = || PROCESS_CREATION_FLAGS(unsafe { GetPriorityClass(GetCurrentProcess()) });
+        let owed = session.clock.now();
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::ring::Keep::memory().fill(&session.ring, vec![packet(owed)]);
+            });
+            hurried(|| {
+                assert_eq!(class(), HIGH_PRIORITY_CLASS);
+                session.catch_up();
+                session.ring.lock().unwrap().end()
+            })
+        });
+        assert!(end > Some(owed));
+        assert_eq!(class(), BELOW_NORMAL_PRIORITY_CLASS);
+        unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) }.unwrap();
     }
 
     #[test]

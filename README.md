@@ -125,7 +125,7 @@ Switching HDR or moving the slider while recording carries into the clip. The la
 
 ## performance
 
-clip runs at below normal CPU priority and lowers its GPU thread priority, so a busy GPU schedules the game first. Closing the window destroys it instead of hiding it. The quick controls, opened from the top bar, show clip's CPU share, memory and video encoder use.
+clip runs at below normal CPU priority, apart from the moment it takes to answer a hotkey, and lowers its GPU thread priority, so a busy GPU schedules the game first. Closing the window destroys it instead of hiding it. The quick controls, opened from the top bar, show clip's CPU share, memory and video encoder use.
 
 ## command line
 
