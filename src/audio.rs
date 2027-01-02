@@ -34,7 +34,8 @@ pub const BLOCK: usize = 2 * CHANNELS as usize;
 // 192 kbps, the highest rate the in-box encoder offers
 pub const AAC_BYTES_PER_SECOND: u32 = 24_000;
 const AAC_FRAME: i64 = 1024 * SECOND / RATE as i64;
-const POLL: Duration = Duration::from_millis(10);
+// just under an aac frame, as a lane's encoder has nothing new to give any sooner
+const POLL: Duration = Duration::from_millis(20);
 // room for the poll loop to stall while a new app's capture activates
 const DEVICE_BUFFER: i64 = SECOND / 2;
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -919,7 +920,7 @@ fn mix<T>(
     *position = end;
     // Mix a muted lane or a pair at 100% in one input, leaving any queued tail untouched.
     // Two samples can saturate immediately. More feeds have to add up before clamping.
-    const SILENCE: &[u8] = &[0; 1024 * BLOCK]; // enough for a missed 10 ms poll
+    const SILENCE: &[u8] = &[0; 2048 * BLOCK]; // enough for a missed 20 ms poll
     match timelines {
         [] if length <= SILENCE.len() => return Some(consume(pts, &SILENCE[..length])),
         [] => return Some(consume(pts, &vec![0; length])),
@@ -974,6 +975,8 @@ fn mix<T>(
 pub struct Aac {
     transform: IMFTransform,
     output_size: u32,
+    /// the sample the last drain got no packet in, for the next one
+    spare: Option<IMFSample>,
 }
 
 impl Aac {
@@ -1017,7 +1020,7 @@ impl Aac {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let output_size = transform.GetOutputStreamInfo(0)?.cbSize.max(8192);
-            Ok(Self { transform, output_size })
+            Ok(Self { transform, output_size, spare: None })
         }
     }
 
@@ -1052,8 +1055,14 @@ impl Aac {
         let mut out = Vec::new();
         loop {
             unsafe {
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
+                let sample = match self.spare.take() {
+                    Some(sample) => sample,
+                    None => {
+                        let sample = MFCreateSample()?;
+                        sample.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
+                        sample
+                    }
+                };
                 let mut buffer = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(Some(sample)),
@@ -1065,7 +1074,10 @@ impl Aac {
                 let sample = std::mem::ManuallyDrop::take(&mut buffer[0].pSample);
                 drop(std::mem::ManuallyDrop::take(&mut buffer[0].pEvents));
                 match result {
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(out),
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        self.spare = sample;
+                        return Ok(out);
+                    }
                     Err(e) => return Err(e),
                     Ok(()) => {
                         let sample = sample.ok_or(windows::core::Error::from(E_FAIL))?;
