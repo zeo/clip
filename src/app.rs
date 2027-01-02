@@ -1331,7 +1331,12 @@ fn record(
             }
             WM_HOTKEY if pressed(&msg).is_some_and(|(action, _)| action == Action::Record) => {
                 match (taping.take(), &current) {
-                    (Some(running), _) => stop_tape(running, None),
+                    (Some(running), _) => {
+                        if let Some(recording) = running.recording.upgrade() {
+                            hurried(|| recording.session.catch_up());
+                        }
+                        stop_tape(running, None)
+                    }
                     (None, Ok(recording)) => {
                         let folder = settings.lock().expect("settings poisoned").folder.clone();
                         let dir = folder.join(&recording.app);
@@ -2648,6 +2653,64 @@ mod tests {
         assert_eq!(step(true, false), 0);
     }
 
+    /// a session with no threads, whose rings only hold what a test puts in
+    fn silent_session(lanes: usize) -> Session {
+        let codec = crate::encode::Codec::H264;
+        let ring = || Arc::new(Mutex::new(crate::ring::Ring::new(60 * SECOND)));
+        Session {
+            clock: crate::ring::Clock::start(),
+            summary: String::new(),
+            on_cpu: false,
+            buffer: 1,
+            short: None,
+            spool: None,
+            format: crate::encode::Format { width: 2, height: 2, fps: 1, bitrate: 1, codec },
+            mastering: None,
+            names: vec![String::new(); lanes],
+            ring: ring(),
+            rings: (0..lanes).map(|_| ring()).collect(),
+            stop: Default::default(),
+            shots: Default::default(),
+            video: None,
+            died: Default::default(),
+            sound: None,
+        }
+    }
+
+    fn packet(pts: i64) -> crate::ring::Packet {
+        crate::ring::Packet { pts, duration: SECOND / 60, key: true, data: vec![0] }
+    }
+
+    #[test]
+    fn a_press_waits_for_sound_that_is_behind_the_picture() {
+        let session = silent_session(2);
+        let put = |ring: &Mutex<crate::ring::Ring>, pts| {
+            crate::ring::Keep::memory().fill(ring, vec![packet(pts)]);
+        };
+        let now = session.clock.now();
+        put(&session.ring, now);
+        put(&session.rings[0], now);
+        // the last lane's thread had no core for two seconds
+        put(&session.rings[1], now - 2 * SECOND);
+        let end = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                put(&session.rings[1], now);
+            });
+            session.catch_up();
+            session.rings[1].lock().unwrap().end()
+        });
+        assert!(end > Some(now));
+        // a quiet source trails that much all the time, and a press doesn't wait for it
+        let session = silent_session(1);
+        let now = session.clock.now();
+        put(&session.ring, now);
+        put(&session.rings[0], now - SECOND / 5);
+        let asked = Instant::now();
+        session.catch_up();
+        assert!(asked.elapsed() < Duration::from_millis(100));
+    }
+
     #[test]
     fn a_press_runs_ahead_of_ordinary_threads_until_its_moment_is_taken() {
         let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -2663,26 +2726,7 @@ mod tests {
         // kept from before the wait, as a thread without a core can't raise itself
         assert_eq!(next(WM_HOTKEY), THREAD_PRIORITY_TIME_CRITICAL.0);
 
-        let (clock, codec) = (crate::ring::Clock::start(), crate::encode::Codec::H264);
-        let session = Session {
-            clock,
-            summary: String::new(),
-            on_cpu: false,
-            buffer: 1,
-            short: None,
-            spool: None,
-            format: crate::encode::Format { width: 2, height: 2, fps: 1, bitrate: 1, codec },
-            mastering: None,
-            names: Vec::new(),
-            ring: Arc::new(Mutex::new(crate::ring::Ring::new(60 * SECOND))),
-            rings: Vec::new(),
-            stop: Default::default(),
-            shots: Default::default(),
-            video: None,
-            died: Default::default(),
-            sound: None,
-        };
-        let packet = |pts| crate::ring::Packet { pts, duration: SECOND / 60, key: true, data: vec![0] };
+        let session = silent_session(0);
         crate::ring::Keep::memory().fill(&session.ring, vec![packet(-2 * SECOND)]);
         // neither can write a file there, which they only try once they have the moment
         let nowhere = Path::new("no such folder/clip.mp4");

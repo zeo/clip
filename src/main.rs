@@ -379,11 +379,15 @@ impl Session {
     }
 
     /// waits for the buffer to reach the present when its threads had no core for a while, half a second at most.
-    /// it always trails by a few frames, which a clip goes without
+    /// it always trails by a few frames, and its sound by up to a fifth of a second when a source is quiet, which a
+    /// clip goes without
     pub fn catch_up(&self) {
         let (now, asked) = (self.clock.now(), Instant::now());
-        let behind = || self.ring.lock().expect("ring poisoned").end().is_some_and(|end| end < now - SECOND / 4);
-        while behind() && asked.elapsed() < Duration::from_millis(500) {
+        let behind =
+            |ring: &Mutex<Ring>, by| ring.lock().expect("ring poisoned").end().is_some_and(|end| end < now - by);
+        while (behind(&self.ring, SECOND / 4) || self.rings.iter().any(|ring| behind(ring, SECOND * 2 / 5)))
+            && asked.elapsed() < Duration::from_millis(500)
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
